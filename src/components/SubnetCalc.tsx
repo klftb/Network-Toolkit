@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Download, Calculator } from 'lucide-react';
 import { downloadReport, ipToLong, longToIp } from '../lib/utils';
+import { showAppToast } from '../lib/uiPrompt';
 import { addHistory } from '../lib/history';
 import { ToolComponentProps } from '../types';
 
@@ -76,13 +77,13 @@ export function SubnetCalc({ onExportReady }: ToolComponentProps) {
      const targetPrefix = parseInt(targetCidr, 10);
      
      if (isNaN(targetPrefix) || targetPrefix <= basePrefix || targetPrefix > 32) {
-        alert('目标掩码长度必须大于当前掩码长度且小于等于 32');
+        showAppToast('目标掩码长度必须大于当前掩码长度且小于等于 32', 'error');
         return;
      }
      
      const numSubnets = Math.pow(2, targetPrefix - basePrefix);
      if (numSubnets > 4096) {
-        alert('生成的子网数量过多 (> 4096)，为避免卡顿，请重新选择参数。');
+        showAppToast('生成的子网数量过多 (> 4096)，为避免卡顿，请重新选择参数。', 'error');
         return;
      }
      

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { getHistory, HistoryEntry, clearHistory } from '../lib/history';
+import { appConfirm } from '../lib/uiPrompt';
 import { Trash2, Clock, Globe, Search, ShieldCheck, Activity, Zap, Route, Network, MapPin } from 'lucide-react';
 import { ToolId } from '../types';
 
@@ -17,8 +18,8 @@ export function HistoryTool({ setCurrentTool }: HistoryToolProps) {
     return () => window.removeEventListener('history_updated', handleUpdate);
   }, []);
 
-  const handleClear = () => {
-    if (confirm('确定要清空所有本机测试记录吗？')) {
+  const handleClear = async () => {
+    if (await appConfirm('确定要清空所有本机测试记录吗？', '清空测试历史')) {
       clearHistory();
     }
   };

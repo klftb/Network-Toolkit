@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Wifi, Map as MapIcon, RefreshCw, Upload, Crosshair, Download, Layers, FileDown, FileJson, BarChart2, Activity, ChevronRight, ChevronDown } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { showAppToast } from '../lib/uiPrompt';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend } from 'recharts';
 
 interface WifiNetwork {
@@ -155,21 +156,21 @@ export function WifiTool() {
                 
                 if (mapped.length === 0) {
                    setNetworks([]);
-                   alert("扫描完成，但在当前环境中未发现任何无线网络。如果你正在云端运行或没有配置无线网卡，将无法获取真实数据。");
+                   showAppToast("扫描完成，但在当前环境中未发现任何无线网络。如果你正在云端运行或没有配置无线网卡，将无法获取真实数据。", "info");
                 } else {
                    setNetworks(mapped);
                 }
             } else {
                  setNetworks([]);
-                 alert("解析网络数据失败，未收到预期的格式。");
+                 showAppToast("解析网络数据失败，未收到预期的格式。", "error");
             }
         } else {
             const errorText = await response.text();
-            alert(`扫描请求失败 (${response.status}): ${errorText}\n\n注意：本地执行时可能需要管理员权限（如 Windows 的系统权限，或 Mac 的 Location 服务权限）。`);
+            showAppToast(`扫描请求失败 (${response.status}): ${errorText}\n\n注意：本地执行时可能需要管理员权限（如 Windows 的系统权限，或 Mac 的 Location 服务权限）。`, "error");
         }
     } catch (e: any) {
         console.error("Failed to scan wifi:", e);
-        alert(`请求发生异常: ${e.message}`);
+        showAppToast(`请求发生异常: ${e.message}`, "error");
     } finally {
         setScanning(false);
     }
@@ -178,6 +179,9 @@ export function WifiTool() {
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
+      if (mapImage) {
+        URL.revokeObjectURL(mapImage);
+      }
       const url = URL.createObjectURL(file);
       setMapImage(url);
       setPoints([]);
@@ -185,11 +189,19 @@ export function WifiTool() {
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (mapImage) {
+        URL.revokeObjectURL(mapImage);
+      }
+    };
+  }, [mapImage]);
+
   const handleMapClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     if (!mapImage) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
+    const y = e.clientY - rect.top + e.currentTarget.scrollTop;
     
     // Attempt to fetch real Wi-Fi RSSI from server
     let rssiToUse = currentRssi;

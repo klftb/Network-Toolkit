@@ -21,7 +21,8 @@ import {
   GitCompare,
   Wifi,
   KeyRound,
-  Settings
+  Settings,
+  Languages
 } from 'lucide-react';
 import { ToolId } from '../types';
 import { cn } from '../lib/utils';
@@ -51,6 +52,7 @@ export function Sidebar({ currentTool, setCurrentTool, isOpen, setIsOpen }: Side
 
   const menuItems: { id: ToolId; label: string; icon: React.ReactNode }[] = [
     { id: 'dashboard', label: '仪表盘', icon: <Activity className="w-5 h-5" /> },
+    { id: 'translator', label: '会话翻译', icon: <Languages className="w-5 h-5" /> },
     { id: 'ping', label: 'Ping / TCPing', icon: <Network className="w-5 h-5" /> },
     { id: 'tracert', label: '路由追踪 (MTR)', icon: <Route className="w-5 h-5" /> },
     { id: 'portscan', label: 'IP/端口扫描', icon: <Search className="w-5 h-5" /> },
@@ -147,7 +149,7 @@ export function Sidebar({ currentTool, setCurrentTool, isOpen, setIsOpen }: Side
         
         {!isCollapsed && (
           <div className="px-4 py-3 text-[11px] text-slate-400 text-center border-t border-[#E0E0E0]/50 relative group">
-            <span className="group-hover:opacity-0 transition-opacity">Network Toolkit v1.4<br/>Powered by Fabio Ben</span>
+            <span className="group-hover:opacity-0 transition-opacity">Network Toolkit v1.5<br/>Powered by Fabio Ben</span>
           </div>
         )}
       </div>

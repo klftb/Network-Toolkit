@@ -1,14 +1,19 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Server, Download, Upload, Play, Square, FolderOpen, Settings, Activity, CircleAlert, XCircle } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { showAppToast } from '../lib/uiPrompt';
 
 export function TftpTool() {
   // Server state
   const [serverRunning, setServerRunning] = useState(false);
-  const [serverDir, setServerDir] = useState('C:\\TFTP-Root');
+  const [serverDir, setServerDir] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.platform.toLowerCase().includes('win')
+      ? 'C:\\TFTP-Root'
+      : '/tmp/tftp-root'
+  );
   const [serverLogs, setServerLogs] = useState<string[]>([]);
   const [activeTransfers, setActiveTransfers] = useState<Record<string, any>>({});
-  const [eventSource, setEventSource] = useState<EventSource | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   const formatBytes = (bytes: number) => {
     if (bytes === 0) return '0 B';
@@ -19,7 +24,7 @@ export function TftpTool() {
   };
 
   const setupEventSource = () => {
-    if (eventSource) return;
+    if (eventSourceRef.current) return;
     const es = new EventSource('/api/tftp/events');
     es.onmessage = (e) => {
       try {
@@ -28,19 +33,20 @@ export function TftpTool() {
           setServerLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ${payload.message}`]);
         } else if (payload.type === 'progress') {
           const data = payload.data;
+          const transferKey = data.id || data.file;
           setActiveTransfers(prev => {
             const next = { ...prev };
             if (data.done) {
-              delete next[data.file];
+              delete next[transferKey];
             } else {
-              next[data.file] = data;
+              next[transferKey] = data;
             }
             return next;
           });
         }
       } catch (err) {}
     };
-    setEventSource(es);
+    eventSourceRef.current = es;
   };
 
   useEffect(() => {
@@ -54,8 +60,9 @@ export function TftpTool() {
       })
       .catch(() => {});
     return () => {
-      if (eventSource) {
-        eventSource.close();
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
       }
     };
   }, []);
@@ -83,9 +90,9 @@ export function TftpTool() {
     try {
       await fetch('/api/tftp/stop', { method: 'POST' });
       setServerRunning(false);
-      if (eventSource) {
-        eventSource.close();
-        setEventSource(null);
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
       }
     } catch (e: any) {
       setServerLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] 停止请求异常: ${e.message}`]);
@@ -127,7 +134,21 @@ export function TftpTool() {
                     onChange={(e) => setServerDir(e.target.value)}
                     className="w-full h-[36px] bg-[#F8F9FA] border border-[#E0E0E0] rounded-[6px] px-3 text-[13px] text-slate-800 focus:outline-none focus:border-slate-400 focus:bg-white transition-colors"
                   />
-                  <button className="h-[36px] px-3 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-[6px] text-slate-700 transition-colors flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (window.electronAPI?.selectDirectory) {
+                        const res = await window.electronAPI.selectDirectory();
+                        if (res.success && res.path) {
+                          setServerDir(res.path);
+                        }
+                      } else {
+                        showAppToast('浏览器模式下请直接输入服务端本地目录路径', 'info');
+                      }
+                    }}
+                    title="选择本地目录"
+                    className="h-[36px] px-3 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-[6px] text-slate-700 transition-colors flex items-center justify-center"
+                  >
                     <FolderOpen className="w-4 h-4" />
                   </button>
                 </div>
@@ -161,7 +182,7 @@ export function TftpTool() {
                 <Activity className="w-4 h-4" /> 实时传输状态
               </h2>
               {Object.values(activeTransfers).map(t => (
-                <div key={t.file} className="flex flex-col gap-2 p-3 bg-[#F8F9FA] rounded-[8px] border border-slate-200">
+                <div key={t.id || t.file} className="flex flex-col gap-2 p-3 bg-[#F8F9FA] rounded-[8px] border border-slate-200">
                   <div className="flex justify-between items-center text-[13px]">
                     <div className="flex items-center gap-2 font-medium text-slate-800">
                       {t.direction === 'download' ? <Upload className="w-4 h-4 text-emerald-500" /> : <Download className="w-4 h-4 text-blue-500" />}
@@ -182,7 +203,7 @@ export function TftpTool() {
                           await fetch('/api/tftp/cancel', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ file: t.file })
+                            body: JSON.stringify({ id: t.id, file: t.file })
                           });
                         } catch (e) {}
                       }}

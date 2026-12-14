@@ -313,7 +313,7 @@ export function DnsTool({ onExportReady }: ToolComponentProps) {
     // Track test history
     const successCount = filteredDns.filter(r => testResults[r.ip]?.status === 'success' || r.ip).length; // approximate
     addHistory({
-      toolId: 'dns-lookup',
+      toolId: 'dns',
       toolName: 'DNS公网地址探测',
       target: activeTab === 'domestic' ? '国内主要DNS集群' : '国际主要DNS集群',
       summary: `一键测速完成，共解析 ${filteredDns.length} 个服务器`

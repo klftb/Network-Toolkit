@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Search, Download, AlertCircle, ChevronDown, ChevronUp, CheckCircle, ShieldAlert } from "lucide-react";
 import { downloadReport, cn, parseTargetRanges } from "../lib/utils";
+import { showAppToast } from "../lib/uiPrompt";
 import { addHistory } from "../lib/history";
 import { ToolComponentProps } from "../types";
 
@@ -40,7 +41,7 @@ export function PortScanner({ onExportReady }: ToolComponentProps) {
       if (start > 0 && end >= start && end - start <= 65535) {
         for (let i = start; i <= end; i++) portsToScan.push(i);
       } else {
-        alert("无效的端口范围，一次最多扫描 65535 个端口");
+        showAppToast("无效的端口范围，一次最多扫描 65535 个端口", "error");
         return;
       }
     } else {
@@ -55,8 +56,9 @@ export function PortScanner({ onExportReady }: ToolComponentProps) {
     const targetsToScan = parseTargetRanges(target);
 
     if (targetsToScan.length > 256) {
-      alert(
+      showAppToast(
         `目标 IP 数量 (${targetsToScan.length}) 超过安全限制，最多支持 256 个目标。`,
+        "error"
       );
       return;
     }

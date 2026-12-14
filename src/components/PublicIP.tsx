@@ -49,16 +49,16 @@ export function PublicIP({ onExportReady }: ToolComponentProps) {
       const res = await fetch(`/api/myip?provider=${provider}`);
       const data = await res.json();
       let detectedIp = data.ip;
-      
-      let backendIps = null;
-      // Let's also fetch from the backend proxy directly incase they run locally with split routing
+
+      // Also fetch backend split-routing info; only fallback if primary provider failed/local
       try {
         const backendRes = await fetch(`/api/backend-ip`);
         const backendData = await backendRes.json();
         if (backendData.chinaz || backendData.ipapi) {
-            backendIps = backendData;
             setMyBackendIps(backendData);
-            detectedIp = geoSource === 'ip38' ? backendData.chinaz : backendData.ipapi;
+            if (!detectedIp || detectedIp.startsWith('Unknown')) {
+              detectedIp = geoSource === 'ip38' ? backendData.chinaz : backendData.ipapi;
+            }
         }
       } catch (e) {
          console.warn("Backend IP fetch failed", e);
@@ -165,7 +165,7 @@ export function PublicIP({ onExportReady }: ToolComponentProps) {
             <option value="ip38">国内线路 (ip38.com)</option>
             <option value="ipapi">国际线路 (ip-api.com)</option>
           </select>
-          {ip === searchInput.trim() || !searchInput ? null : (
+          {!searchInput.trim() && (
             <select 
               value={provider} 
               onChange={(e) => setProvider(e.target.value as 'ipify' | 'ip38' | 'ip138')}

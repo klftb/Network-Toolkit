@@ -2,10 +2,19 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   KeyRound, Copy, Check, RefreshCw, Plus, Trash2, Edit2, Eye, EyeOff, Save, 
   X, List, Shield, Clock, ArrowRight, ShieldCheck, Download, Upload, 
-  Lock, Unlock, Search, ShieldAlert, KeyRound as MasterKeyIcon,
-  AlertCircle, CheckCircle2, Info
+  Lock, Unlock, Search, KeyRound as MasterKeyIcon
 } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { showAppToast } from '../lib/uiPrompt';
+import {
+  decryptVaultRecords,
+  deriveVaultKey,
+  EncryptedVaultPayload,
+  encryptVaultRecords,
+  generateRandomHex,
+  generateSecurePassword,
+  hashMasterPassword,
+} from '../lib/vaultCrypto';
 import * as kdbxweb from 'kdbxweb';
 
 export interface PasswordRecord {
@@ -23,43 +32,26 @@ interface PasswordToolProps {
   isActive?: boolean;
 }
 
-// 加盐 SHA-256 安全哈希计算
-async function hashPassword(password: string, salt: string): Promise<string> {
-  const enc = new TextEncoder();
-  const data = enc.encode(salt + password);
-  const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-function generateSalt(): string {
-  const arr = new Uint8Array(16);
-  window.crypto.getRandomValues(arr);
-  return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
 const AUTO_LOCK_TIMEOUT = 5 * 60 * 1000; // 5分钟无操作自动锁定
+const ENC_VAULT_KEY = 'pwd_records_enc';
+const LEGACY_VAULT_KEY = 'pwd_records';
+
+function loadLegacyPlaintextRecords(): PasswordRecord[] {
+  const saved = localStorage.getItem(LEGACY_VAULT_KEY);
+  if (!saved) return [];
+  try {
+    const parsed = JSON.parse(saved);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 export function PasswordTool({ isActive = true }: PasswordToolProps) {
   const [activeTab, setActiveTab] = useState<'generator' | 'manager'>('manager');
 
-  // === 统一的轻量级 Toast 提示系统（彻底杜绝阻塞性 alert 导致的窗口键盘永久失焦 bug） ===
-  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
-  const toastTimerRef = useRef<any>(null);
-
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    setToast({ message, type });
-    toastTimerRef.current = setTimeout(() => {
-      setToast(null);
-    }, 3500);
-
-    // 在 Electron 中通知主进程确保窗口获得焦点
-    if (typeof window !== 'undefined' && (window as any).require) {
-      try {
-        (window as any).require('electron').ipcRenderer.send('focus-window');
-      } catch (e) {}
-    }
+    showAppToast(message, type);
   }, []);
 
   // === 主密码与锁屏安全状态 ===
@@ -126,12 +118,55 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
   const [exportError, setExportError] = useState('');
   const [isExporting, setIsExporting] = useState(false);
 
-  // Focus Refs
+  // Focus Refs & Encrypted Vault Session Refs
   const titleInputRef = useRef<HTMLInputElement>(null);
   const unlockInputRef = useRef<HTMLInputElement>(null);
   const initInputRef = useRef<HTMLInputElement>(null);
+  const vaultKeyRef = useRef<CryptoKey | null>(null);
+  const vaultKdfSaltRef = useRef<string | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
-  // 1. 初始化检查主密码是否存在及加载记录
+  const clearSessionSecrets = useCallback(() => {
+    vaultKeyRef.current = null;
+    vaultKdfSaltRef.current = null;
+    setRecords([]);
+    setVisiblePasswords({});
+    setEditingRecord(null);
+    setShowFormModal(false);
+    setFormTitle('');
+    setFormUsername('');
+    setFormPassword('');
+    setFormNotes('');
+    setFormError('');
+    setRecordToDelete(null);
+    setShowImportModal(false);
+    setImportPassword('');
+    setShowExportModal(false);
+    setExportPassword('');
+    setConfirmExportPassword('');
+    setShowChangeMasterModal(false);
+    setOldMasterPassword('');
+    setNewMasterPassword('');
+    setConfirmNewMasterPassword('');
+  }, []);
+
+  const persistEncryptedRecords = useCallback((nextRecords: PasswordRecord[]) => {
+    const key = vaultKeyRef.current;
+    const kdfSalt = vaultKdfSaltRef.current;
+    if (!key || !kdfSalt) return;
+    saveQueueRef.current = saveQueueRef.current
+      .then(async () => {
+        const encrypted = await encryptVaultRecords(nextRecords, key, kdfSalt);
+        localStorage.setItem(ENC_VAULT_KEY, JSON.stringify(encrypted));
+        localStorage.removeItem(LEGACY_VAULT_KEY);
+      })
+      .catch((err) => {
+        console.error('Failed to encrypt vault records:', err);
+        showToast('密码本加密保存失败，请检查存储空间', 'error');
+      });
+  }, [showToast]);
+
+  // 1. 初始化检查主密码是否存在（锁定状态下绝不将密码加载进内存）
   useEffect(() => {
     const masterHash = localStorage.getItem('pwd_master_hash');
     const masterSalt = localStorage.getItem('pwd_master_salt');
@@ -141,18 +176,6 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
     } else {
       setHasMasterPassword(false);
       setIsUnlocked(false);
-    }
-
-    const saved = localStorage.getItem('pwd_records');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setRecords(parsed);
-        }
-      } catch (e) {
-        console.error('Failed to parse password records');
-      }
     }
   }, []);
 
@@ -169,6 +192,7 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
 
     const checkInterval = setInterval(() => {
       if (Date.now() - lastActiveRef.current >= AUTO_LOCK_TIMEOUT) {
+        clearSessionSecrets();
         setIsUnlocked(false);
       }
     }, 5000);
@@ -177,16 +201,17 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
       events.forEach(event => window.removeEventListener(event, handleUserActivity));
       clearInterval(checkInterval);
     };
-  }, [isUnlocked, isActive]);
+  }, [isUnlocked, isActive, clearSessionSecrets]);
 
   // 当标签重新激活时检查是否超时
   useEffect(() => {
     if (isActive && isUnlocked) {
       if (Date.now() - lastActiveRef.current >= AUTO_LOCK_TIMEOUT) {
+        clearSessionSecrets();
         setIsUnlocked(false);
       }
     }
-  }, [isActive, isUnlocked]);
+  }, [isActive, isUnlocked, clearSessionSecrets]);
 
   // 安全聚焦处理：避免直接在元素上使用 autoFocus 造成 Electron 挂载焦点丢失
   useEffect(() => {
@@ -214,6 +239,7 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
 
   // 手动锁定
   const handleLock = () => {
+    clearSessionSecrets();
     setIsUnlocked(false);
     setUnlockPassword('');
     setUnlockError('');
@@ -231,18 +257,28 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
       return;
     }
 
-    const salt = generateSalt();
-    const hash = await hashPassword(initMasterPassword, salt);
+    const salt = generateRandomHex(16);
+    const hash = await hashMasterPassword(initMasterPassword, salt);
+    const kdfSalt = generateRandomHex(16);
+    const key = await deriveVaultKey(initMasterPassword, kdfSalt);
+    const legacyRecords = loadLegacyPlaintextRecords();
+    const encrypted = await encryptVaultRecords(legacyRecords, key, kdfSalt);
+
     localStorage.setItem('pwd_master_hash', hash);
     localStorage.setItem('pwd_master_salt', salt);
+    localStorage.setItem(ENC_VAULT_KEY, JSON.stringify(encrypted));
+    localStorage.removeItem(LEGACY_VAULT_KEY);
 
+    vaultKeyRef.current = key;
+    vaultKdfSaltRef.current = kdfSalt;
+    setRecords(legacyRecords);
     setHasMasterPassword(true);
     setIsUnlocked(true);
     lastActiveRef.current = Date.now();
     setInitMasterPassword('');
     setInitConfirmPassword('');
     setInitMasterError('');
-    showToast('主访问密码设置成功，已解锁！', 'success');
+    showToast('主访问密码设置成功，已启用本地加密存储！', 'success');
   };
 
   // 解锁密码管理
@@ -260,19 +296,46 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
       return;
     }
 
-    const currentHash = await hashPassword(unlockPassword, savedSalt);
-    if (currentHash === savedHash) {
+    const currentHash = await hashMasterPassword(unlockPassword, savedSalt);
+    if (currentHash !== savedHash) {
+      setUnlockError('主密码错误，请重新输入');
+      return;
+    }
+
+    try {
+      const rawEnc = localStorage.getItem(ENC_VAULT_KEY);
+      if (rawEnc) {
+        const parsedEnc = JSON.parse(rawEnc) as EncryptedVaultPayload;
+        const { records: decrypted, key } = await decryptVaultRecords<PasswordRecord>(parsedEnc, unlockPassword);
+        vaultKeyRef.current = key;
+        vaultKdfSaltRef.current = parsedEnc.kdfSalt;
+        setRecords(decrypted);
+        localStorage.removeItem(LEGACY_VAULT_KEY);
+      } else {
+        // 自动将旧版明文存储平滑升级迁移为 AES-GCM 加密存储
+        const legacyRecords = loadLegacyPlaintextRecords();
+        const kdfSalt = generateRandomHex(16);
+        const key = await deriveVaultKey(unlockPassword, kdfSalt);
+        const encrypted = await encryptVaultRecords(legacyRecords, key, kdfSalt);
+        localStorage.setItem(ENC_VAULT_KEY, JSON.stringify(encrypted));
+        localStorage.removeItem(LEGACY_VAULT_KEY);
+        vaultKeyRef.current = key;
+        vaultKdfSaltRef.current = kdfSalt;
+        setRecords(legacyRecords);
+      }
+
       setIsUnlocked(true);
       setUnlockPassword('');
       setUnlockError('');
       lastActiveRef.current = Date.now();
       showToast('解锁成功', 'success');
-    } else {
-      setUnlockError('主密码错误，请重新输入');
+    } catch (err) {
+      console.error('Vault decrypt error:', err);
+      setUnlockError('密码本解密失败，数据可能已损坏');
     }
   };
 
-  // 修改主密码
+  // 修改主密码（同时使用新密钥重加密密码本）
   const handleChangeMasterPassword = async () => {
     if (!oldMasterPassword) {
       setChangeMasterError('请输入当前主密码');
@@ -295,32 +358,41 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
       return;
     }
 
-    const oldHash = await hashPassword(oldMasterPassword, savedSalt);
+    const oldHash = await hashMasterPassword(oldMasterPassword, savedSalt);
     if (oldHash !== savedHash) {
       setChangeMasterError('原主密码验证失败，请输入正确的密码');
       return;
     }
 
-    const newSalt = generateSalt();
-    const newHash = await hashPassword(newMasterPassword, newSalt);
+    const newSalt = generateRandomHex(16);
+    const newHash = await hashMasterPassword(newMasterPassword, newSalt);
+    const newKdfSalt = generateRandomHex(16);
+    const newKey = await deriveVaultKey(newMasterPassword, newKdfSalt);
+    const reEncrypted = await encryptVaultRecords(records, newKey, newKdfSalt);
+
     localStorage.setItem('pwd_master_hash', newHash);
     localStorage.setItem('pwd_master_salt', newSalt);
+    localStorage.setItem(ENC_VAULT_KEY, JSON.stringify(reEncrypted));
+    localStorage.removeItem(LEGACY_VAULT_KEY);
+
+    vaultKeyRef.current = newKey;
+    vaultKdfSaltRef.current = newKdfSalt;
 
     setShowChangeMasterModal(false);
     setOldMasterPassword('');
     setNewMasterPassword('');
     setConfirmNewMasterPassword('');
     setChangeMasterError('');
-    showToast('主访问密码修改成功！', 'success');
+    showToast('主访问密码修改成功，已重新加密本地库！', 'success');
   };
 
-  // 保存记录至本地
+  // 保存记录至本地加密库
   const saveRecords = (newRecords: PasswordRecord[]) => {
     setRecords(newRecords);
-    localStorage.setItem('pwd_records', JSON.stringify(newRecords));
+    persistEncryptedRecords(newRecords);
   };
 
-  // 密码生成器逻辑
+  // 密码生成器逻辑（使用密码学安全随机数 CSPRNG）
   const generatePassword = useCallback(() => {
     let charset = '';
     if (includeLowercase) charset += 'abcdefghijklmnopqrstuvwxyz';
@@ -333,11 +405,7 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
       return;
     }
 
-    let newPassword = '';
-    for (let i = 0; i < length; ++i) {
-      newPassword += charset.charAt(Math.floor(Math.random() * charset.length));
-    }
-    setPassword(newPassword);
+    setPassword(generateSecurePassword(length, charset));
     setCopiedGen(false);
   }, [length, includeUppercase, includeLowercase, includeNumbers, includeSymbols]);
 
@@ -469,7 +537,6 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
     setFormTitle('');
     setFormUsername('');
     setFormPassword(password);
-    setFormUrl('');
     setFormNotes('');
     setFormError('');
     setActiveTab('manager');
@@ -601,12 +668,10 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
       const dateStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
       const defaultFilename = `passwords_backup_${dateStr}.kdbx`;
 
-      // 1. Electron 环境：弹出原生另存为窗口
+      // 1. Electron 环境：通过安全 Preload Bridge 弹出原生另存为窗口
       let savedByElectron = false;
-      const isElectron = typeof window !== 'undefined' && (window as any).process && (window as any).process.type;
-      if (isElectron || (window as any).require) {
+      if (window.electronAPI?.saveKdbxFile) {
         try {
-          const { ipcRenderer } = (window as any).require('electron');
           let binary = '';
           const bytes = new Uint8Array(arrayBuffer);
           const len = bytes.byteLength;
@@ -615,7 +680,7 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
           }
           const base64 = window.btoa(binary);
 
-          const res = await ipcRenderer.invoke('save-kdbx-file', {
+          const res = await window.electronAPI.saveKdbxFile({
             defaultName: defaultFilename,
             arrayBufferBase64: base64
           });
@@ -663,24 +728,19 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
     }
   };
 
+  const normalizedQuery = (searchQuery || '').toLowerCase().trim();
+  const filteredRecords = normalizedQuery
+    ? records.filter(record =>
+        (record.title || '').toLowerCase().includes(normalizedQuery) ||
+        (record.username || '').toLowerCase().includes(normalizedQuery) ||
+        (record.notes || '').toLowerCase().includes(normalizedQuery)
+      )
+    : records;
+
   // ================= 视图：未解锁状态 =================
   if (!isUnlocked) {
     return (
       <div className="p-6 max-w-4xl mx-auto h-full flex flex-col justify-center items-center relative">
-        {/* 全局 Toast */}
-        {toast && (
-          <div className={cn(
-            "fixed top-6 right-6 z-50 flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-sm animate-in fade-in slide-in-from-top-4 duration-200",
-            toast.type === 'success' && "bg-white border-green-200 text-green-800 shadow-green-100",
-            toast.type === 'error' && "bg-white border-red-200 text-red-800 shadow-red-100",
-            toast.type === 'info' && "bg-white border-slate-200 text-slate-800 shadow-slate-100"
-          )}>
-            {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0" />}
-            {toast.type === 'error' && <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />}
-            {toast.type === 'info' && <Info className="w-4 h-4 text-blue-600 shrink-0" />}
-            <span className="font-medium">{toast.message}</span>
-          </div>
-        )}
 
         {!hasMasterPassword ? (
           // 首次使用：引导设置主访问密码
@@ -799,20 +859,6 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
   // ================= 视图：已解锁管理状态 =================
   return (
     <div className="p-6 max-w-6xl mx-auto h-full flex flex-col gap-6 relative">
-      {/* 全局 Toast 提示组件 */}
-      {toast && (
-        <div className={cn(
-          "fixed top-6 right-6 z-50 flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-sm animate-in fade-in slide-in-from-top-4 duration-200",
-          toast.type === 'success' && "bg-white border-green-200 text-green-800 shadow-green-100",
-          toast.type === 'error' && "bg-white border-red-200 text-red-800 shadow-red-100",
-          toast.type === 'info' && "bg-white border-slate-200 text-slate-800 shadow-slate-100"
-        )}>
-          {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0" />}
-          {toast.type === 'error' && <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />}
-          {toast.type === 'info' && <Info className="w-4 h-4 text-blue-600 shrink-0" />}
-          <span className="font-medium">{toast.message}</span>
-        </div>
-      )}
 
       {/* 顶部标题与安全控制栏 */}
       <div className="flex items-center justify-between">
@@ -1070,15 +1116,7 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
                     </tr>
                   </thead>
                   <tbody>
-                    {records.filter(record => {
-                      const q = (searchQuery || '').toLowerCase().trim();
-                      if (!q) return true;
-                      return (
-                        (record.title || '').toLowerCase().includes(q) || 
-                        (record.username || '').toLowerCase().includes(q) ||
-                        (record.notes || '').toLowerCase().includes(q)
-                      );
-                    }).map(record => (
+                    {filteredRecords.map(record => (
                       <tr key={record.id} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
                         <td className="px-4 py-3 font-medium text-slate-800 break-words max-w-[200px]">
                           {record.title || '未命名'}
@@ -1135,15 +1173,7 @@ export function PasswordTool({ isActive = true }: PasswordToolProps) {
                         </td>
                       </tr>
                     ))}
-                    {records.length > 0 && records.filter(record => {
-                      const q = (searchQuery || '').toLowerCase().trim();
-                      if (!q) return true;
-                      return (
-                        (record.title || '').toLowerCase().includes(q) || 
-                        (record.username || '').toLowerCase().includes(q) ||
-                        (record.notes || '').toLowerCase().includes(q)
-                      );
-                    }).length === 0 && (
+                    {records.length > 0 && filteredRecords.length === 0 && (
                       <tr>
                         <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
                           未找到符合条件的记录

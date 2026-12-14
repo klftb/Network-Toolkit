@@ -17,6 +17,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { cn, downloadReport } from '../lib/utils';
+import { appConfirm } from '../lib/uiPrompt';
 import { addHistory } from '../lib/history';
 import { ToolComponentProps } from '../types';
 
@@ -243,9 +244,9 @@ export function TemplatesTool({ onExportReady }: ToolComponentProps) {
   };
 
   // Delete matching config
-  const handleDeleteTemplate = (id: string, e: React.MouseEvent) => {
+  const handleDeleteTemplate = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm('您确定要彻底删除该配置模板吗？此操作无法撤销。')) return;
+    if (!(await appConfirm('您确定要彻底删除该配置模板吗？此操作无法撤销。', '删除配置模板'))) return;
 
     const filtered = templates.filter(t => t.id !== id);
     persistTemplates(filtered);
@@ -256,8 +257,8 @@ export function TemplatesTool({ onExportReady }: ToolComponentProps) {
   };
 
   // Reset to original predefined backups
-  const handleResetToDefaults = () => {
-    if (!window.confirm('该操作将清除您新增的所有自定义模板，并重新回滚所有系统自带出厂设置。继续？')) return;
+  const handleResetToDefaults = async () => {
+    if (!(await appConfirm('该操作将清除您新增的所有自定义模板，并重新回滚所有系统自带出厂设置。继续？', '恢复出厂模板'))) return;
     persistTemplates(DEFAULT_TEMPLATES);
     setSelectedTemplate(DEFAULT_TEMPLATES[0]);
     addHistory({

@@ -11,15 +11,240 @@ import SftpClient from "ssh2-sftp-client";
 import multer from "multer";
 import os from "os";
 import fs from "fs";
+import crypto from "crypto";
 import { EventEmitter } from "events";
 // @ts-ignore
 import tftp from "tftp";
 
 import { Transform } from "stream";
+import {
+  buildSftpConnectConfig,
+  buildSftpPoolKey,
+  decodeCommandOutput,
+  formatSshHandshakeDebugLine,
+  isLoopbackAddress,
+  isSafeTarget,
+  isSafePathWithinRoot,
+  resolveConnectTimeoutMs,
+  sanitizeLocalFilename,
+  sanitizeTransferId,
+  SftpConnectParams,
+  validatePortScanInput,
+} from "./server/utils";
+
+function extractSftpParams(body: any): SftpConnectParams {
+  const { host, port, user, password, privateKey, passphrase, timeoutSec } = body || {};
+  return {
+    host,
+    port,
+    user,
+    password,
+    privateKey,
+    passphrase,
+    readyTimeout: resolveConnectTimeoutMs(timeoutSec, 25000),
+  };
+}
+
+const SFTP_IDLE_TTL_MS = 120000;
+const SFTP_POOL_MAX_PER_KEY = 4;
+const SFTP_HIGH_WATER_MARK = 512 * 1024;
+const SFTP_FAST_CONCURRENCY = 64;
+const SFTP_FAST_CHUNK_SIZE = 32768;
+
+const sftpIdlePool = new Map<string, Array<{ client: SftpClient; timer: NodeJS.Timeout }>>();
+
+async function createConnectedSftp(
+  params: SftpConnectParams,
+  onDebugLine?: (formattedLine: string) => void
+): Promise<SftpClient> {
+  const sftp = new SftpClient();
+  const baseConfig = buildSftpConnectConfig(params);
+  const config = onDebugLine
+    ? {
+        ...baseConfig,
+        debug: (line: string) => {
+          const formatted = formatSshHandshakeDebugLine(line);
+          if (formatted) onDebugLine(formatted);
+        },
+      }
+    : baseConfig;
+  sftp.on("keyboard-interactive", (_name: string, _instructions: string, _lang: string, prompts: any[], finish: (responses: string[]) => void) => {
+    finish((prompts || []).map(() => config.password || ""));
+  });
+  await sftp.connect(config);
+  return sftp;
+}
+
+function isSftpClientAlive(client: SftpClient): boolean {
+  const raw = client as unknown as { sftp?: unknown; client?: { _sock?: { destroyed?: boolean } } };
+  return Boolean(raw.sftp && !raw.client?._sock?.destroyed);
+}
+
+function checkinSftp(poolKey: string, client: SftpClient) {
+  if (!isSftpClientAlive(client)) {
+    client.end().catch(() => {});
+    return;
+  }
+  const list = sftpIdlePool.get(poolKey) || [];
+  if (list.length >= SFTP_POOL_MAX_PER_KEY) {
+    client.end().catch(() => {});
+    return;
+  }
+  const entry = {
+    client,
+    timer: setTimeout(() => {
+      const current = sftpIdlePool.get(poolKey);
+      if (current) {
+        const idx = current.indexOf(entry);
+        if (idx !== -1) current.splice(idx, 1);
+        if (current.length === 0) sftpIdlePool.delete(poolKey);
+      }
+      client.end().catch(() => {});
+    }, SFTP_IDLE_TTL_MS),
+  };
+  if (typeof entry.timer.unref === "function") entry.timer.unref();
+  list.push(entry);
+  sftpIdlePool.set(poolKey, list);
+}
+
+async function withSftpSession<T>(
+  params: SftpConnectParams,
+  fn: (sftp: SftpClient, markBroken: () => void) => Promise<T>,
+  onDebugLine?: (formattedLine: string) => void
+): Promise<T> {
+  const poolKey = buildSftpPoolKey(params);
+  let client: SftpClient | null = null;
+  const list = sftpIdlePool.get(poolKey);
+  while (list && list.length > 0) {
+    const candidate = list.pop()!;
+    clearTimeout(candidate.timer);
+    if (isSftpClientAlive(candidate.client)) {
+      client = candidate.client;
+      onDebugLine?.("复用已建立的 SFTP 连接会话");
+      break;
+    }
+    candidate.client.end().catch(() => {});
+  }
+  if (list && list.length === 0) sftpIdlePool.delete(poolKey);
+
+  if (!client) {
+    client = await createConnectedSftp(params, onDebugLine);
+  }
+
+  let broken = false;
+  const markBroken = () => {
+    broken = true;
+  };
+  try {
+    const result = await fn(client, markBroken);
+    if (broken) {
+      await client.end().catch(() => {});
+    } else {
+      checkinSftp(poolKey, client);
+    }
+    return result;
+  } catch (err) {
+    await client.end().catch(() => {});
+    throw err;
+  }
+}
+
+async function drainSftpPool(params: SftpConnectParams) {
+  const poolKey = buildSftpPoolKey(params);
+  const list = sftpIdlePool.get(poolKey);
+  if (!list) return;
+  sftpIdlePool.delete(poolKey);
+  await Promise.all(
+    list.map((entry) => {
+      clearTimeout(entry.timer);
+      return entry.client.end().catch(() => {});
+    })
+  );
+}
+
+async function sftpFastDownloadFile(
+  sftp: SftpClient,
+  remotePath: string,
+  localPath: string,
+  transferId: string,
+  fileSize: number
+) {
+  if (transferId) {
+    transferProgress.set(transferId, { loaded: 0, total: fileSize || 1, paused: false });
+  }
+  try {
+    await sftp.fastGet(remotePath, localPath, {
+      concurrency: SFTP_FAST_CONCURRENCY,
+      chunkSize: SFTP_FAST_CHUNK_SIZE,
+      step: (totalTransferred: number, _chunk: number, total: number) => {
+        if (transferId) {
+          transferProgress.set(transferId, {
+            loaded: totalTransferred,
+            total: total || fileSize || 1,
+            paused: false,
+          });
+        }
+      },
+    });
+  } catch (err: any) {
+    // Fallback to large-buffer stream if server rejects parallel fastGet
+    if (/not\s*implemented|unsupported|EOPNOTSUPP/i.test(String(err?.message || ""))) {
+      const ws = fs.createWriteStream(localPath, { highWaterMark: SFTP_HIGH_WATER_MARK });
+      await sftp.get(remotePath, ws);
+      return;
+    }
+    throw err;
+  }
+}
+
+async function sftpFastUploadFile(
+  sftp: SftpClient,
+  localPath: string,
+  remotePath: string,
+  transferId: string,
+  fileSize: number
+) {
+  if (transferId) {
+    transferProgress.set(transferId, { loaded: 0, total: fileSize || 1, paused: false });
+  }
+  try {
+    await sftp.fastPut(localPath, remotePath, {
+      concurrency: SFTP_FAST_CONCURRENCY,
+      chunkSize: SFTP_FAST_CHUNK_SIZE,
+      step: (totalTransferred: number, _chunk: number, total: number) => {
+        if (transferId) {
+          transferProgress.set(transferId, {
+            loaded: totalTransferred,
+            total: total || fileSize || 1,
+            paused: false,
+          });
+        }
+      },
+    });
+  } catch (err: any) {
+    if (/not\s*implemented|unsupported|EOPNOTSUPP/i.test(String(err?.message || ""))) {
+      const rs = fs.createReadStream(localPath, { highWaterMark: SFTP_HIGH_WATER_MARK });
+      await sftp.put(rs, remotePath);
+      return;
+    }
+    throw err;
+  }
+}
 
 // Prevent server crashes from unhandled child_process exceptions (like missing traceroute)
 const activeStreams = new Map<string, { stream: any, abort: () => void }>();
 const transferProgress = new Map<string, { loaded: number, total: number, paused: boolean }>();
+const ftpDownloadTokens = new Map<string, { filePath: string, fileName: string, createdAt: number }>();
+
+function cleanupExpiredDownloadTokens() {
+  const now = Date.now();
+  for (const [token, entry] of ftpDownloadTokens.entries()) {
+    if (now - entry.createdAt > 10 * 60 * 1000) {
+      ftpDownloadTokens.delete(token);
+      fs.unlink(entry.filePath, () => {});
+    }
+  }
+}
 
 class PausableStream extends Transform {
   transferId: string;
@@ -29,7 +254,7 @@ class PausableStream extends Transform {
   loaded: number = 0;
 
   constructor(transferId: string, fileSize: number) {
-    super();
+    super({ highWaterMark: SFTP_HIGH_WATER_MARK });
     this.transferId = transferId;
     this.fileSize = fileSize;
     transferProgress.set(transferId, { loaded: 0, total: fileSize, paused: false });
@@ -101,39 +326,46 @@ async function startServer() {
 
   // --- API Routes --- //
 
-  // 0. FTP / SFTP Connection Test
+  // 0. FTP / SFTP Connection Test (and preload "/" listing to save an extra round-trip)
   app.post("/api/ftp/test-connection", async (req, res) => {
-    const { protocol, host, port, user, password } = req.body;
+    const { protocol, host, port, user, password, timeoutSec } = req.body;
     
     if (!host) return res.status(400).json({ success: false, error: "Host is required" });
     
     const start = Date.now();
+    const debugLogs: string[] = [];
+    const pushDebugLog = (line: string) => {
+      if (debugLogs.length < 30 && !debugLogs.includes(line)) {
+        debugLogs.push(line);
+      }
+    };
     try {
       let fileList: string[] = [];
+      let initialFiles: Array<{ name: string; type: string; size: number; mtime: number }> = [];
       if (protocol === "SFTP") {
-        const sftp = new SftpClient();
-        await sftp.connect({
-          host,
-          port: parseInt(port) || 22,
-          username: user || "anonymous",
-          password: password || "",
-          readyTimeout: 5000
-        });
-        const list = await sftp.list("/");
+        const list = await withSftpSession(
+          extractSftpParams(req.body),
+          (sftp) => sftp.list("/"),
+          pushDebugLog
+        );
+        initialFiles = list.map((f) => ({ name: f.name, type: f.type === 'd' ? 'd' : '-', size: f.size, mtime: f.modifyTime }));
         fileList = list.slice(0, 10).map((f) => `${f.type === 'd' ? 'DIR' : 'FILE'} ${f.name} (${f.size} bytes)`);
         if (list.length > 10) fileList.push(`... and ${list.length - 10} more.`);
-        await sftp.end();
       } else {
-        const client = new ftp.Client();
+        const client = new ftp.Client(resolveConnectTimeoutMs(timeoutSec, 30000));
         client.ftp.verbose = false;
-        await client.access({
+        const accessRes = await client.access({
           host,
           port: parseInt(port) || 21,
           user: user || "anonymous",
           password: password || "",
           secure: false
         });
+        if (accessRes?.message) {
+          pushDebugLog(`服务端响应: ${accessRes.message.trim()}`);
+        }
         const list = await client.list("/");
+        initialFiles = list.map((f) => ({ name: f.name, type: f.isDirectory ? 'd' : '-', size: f.size, mtime: f.modifiedAt ? new Date(f.modifiedAt).getTime() : 0 }));
         fileList = list.slice(0, 10).map((f) => `${f.isDirectory ? 'DIR' : 'FILE'} ${f.name} (${f.size} bytes)`);
         if (list.length > 10) fileList.push(`... and ${list.length - 10} more.`);
         client.close();
@@ -142,34 +374,46 @@ async function startServer() {
       const time = Date.now() - start;
       return res.json({ 
         success: true, 
-        time, 
+        time,
+        debugLogs,
+        initialFiles,
         output: `成功连接到 ${protocol} 服务器。\n耗时: ${time}ms\n\n--- 根目录预览 ---\n${fileList.length > 0 ? fileList.join('\n') : '空目录'}`
       });
     } catch (err: any) {
       return res.json({ 
         success: false, 
-        time: null, 
+        time: null,
+        debugLogs,
         output: `连接失败: ${err.message}` 
       });
     }
   });
 
+  // 0.02 SFTP Disconnect (drain idle pooled connections)
+  app.post("/api/ftp/disconnect", async (req, res) => {
+    const { protocol, host, port, user, password, privateKey, passphrase } = req.body || {};
+    if (protocol === "SFTP" && host) {
+      await drainSftpPool({ host, port, user, password, privateKey, passphrase }).catch(() => {});
+    }
+    return res.json({ success: true });
+  });
+
   // 0.05 FTP / SFTP List Directory
   app.post("/api/ftp/list", async (req, res) => {
-    const { protocol, host, port, user, password, currentPath } = req.body;
+    const { protocol, host, port, user, password, timeoutSec, currentPath } = req.body;
     if (!host) return res.status(400).json({ success: false, error: "Host is required" });
 
     try {
       let files: any[] = [];
       const targetPath = currentPath || ".";
       if (protocol === "SFTP") {
-        const sftp = new SftpClient();
-        await sftp.connect({ host, port: parseInt(port) || 22, username: user || "anonymous", password: password || "", readyTimeout: 5000 });
-        const list = await sftp.list(targetPath);
+        const list = await withSftpSession(
+          extractSftpParams(req.body),
+          (sftp) => sftp.list(targetPath)
+        );
         files = list.map(f => ({ name: f.name, type: f.type === 'd' ? 'd' : '-', size: f.size, mtime: f.modifyTime }));
-        await sftp.end();
       } else {
-        const client = new ftp.Client();
+        const client = new ftp.Client(resolveConnectTimeoutMs(timeoutSec, 30000));
         await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
         const list = await client.list(targetPath);
         files = list.map(f => ({ name: f.name, type: f.isDirectory ? 'd' : '-', size: f.size, mtime: f.modifiedAt ? new Date(f.modifiedAt).getTime() : 0 }));
@@ -181,90 +425,342 @@ async function startServer() {
     }
   });
 
-  // 0.1 FTP / SFTP Download
+  // 0.08 Local Filesystem List (loopback-only for Desktop dual-pane browser)
+  app.post("/api/local/list", async (req, res) => {
+    if (!isLoopbackAddress(req.ip) && !isLoopbackAddress(req.socket?.remoteAddress)) {
+      return res.status(403).json({ success: false, error: "Local filesystem access is restricted to localhost." });
+    }
+    try {
+      const requested = typeof req.body?.dirPath === "string" && req.body.dirPath.trim()
+        ? req.body.dirPath.trim()
+        : os.homedir();
+      const resolved = path.resolve(requested);
+      const entries = await fs.promises.readdir(resolved, { withFileTypes: true });
+      const files = (
+        await Promise.all(
+          entries.map(async (entry) => {
+            const fullPath = path.join(resolved, entry.name);
+            let isDir = entry.isDirectory();
+            let size = 0;
+            let mtime = 0;
+            try {
+              const st = await fs.promises.stat(fullPath);
+              isDir = st.isDirectory();
+              size = isDir ? 0 : st.size;
+              mtime = st.mtimeMs;
+            } catch {
+              if (entry.isSymbolicLink()) return null;
+            }
+            return {
+              name: entry.name,
+              path: fullPath,
+              type: isDir ? "d" : "-",
+              size,
+              mtime,
+            };
+          })
+        )
+      ).filter(Boolean);
+
+      let drives: string[] = [];
+      if (process.platform === "win32") {
+        const letters = "CDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+        const checks = await Promise.all(
+          letters.map(async (l) => {
+            const root = `${l}:\\`;
+            try {
+              await fs.promises.access(root);
+              return root;
+            } catch {
+              return null;
+            }
+          })
+        );
+        drives = checks.filter((d): d is string => Boolean(d));
+      }
+
+      const parentPath = path.dirname(resolved);
+      return res.json({
+        success: true,
+        currentPath: resolved,
+        parentPath: parentPath !== resolved ? parentPath : null,
+        homeDir: os.homedir(),
+        desktopDir: path.join(os.homedir(), "Desktop"),
+        downloadsDir: path.join(os.homedir(), "Downloads"),
+        drives,
+        files,
+      });
+    } catch (err: any) {
+      return res.json({ success: false, error: err.message });
+    }
+  });
+
+  // 0.09 Direct Local <-> Remote Transfer (zero temp-file double copy)
+  app.post("/api/ftp/local-transfer", async (req, res) => {
+    if (!isLoopbackAddress(req.ip) && !isLoopbackAddress(req.socket?.remoteAddress)) {
+      return res.status(403).json({ success: false, error: "Direct local transfer is restricted to localhost." });
+    }
+    const {
+      direction,
+      protocol,
+      host,
+      port,
+      user,
+      password,
+      timeoutSec,
+      localPath,
+      localDir,
+      remotePath,
+      transferId,
+    } = req.body || {};
+
+    if (!host || !remotePath || (direction !== "download" && direction !== "upload")) {
+      return res.status(400).json({ success: false, error: "Missing required transfer parameters" });
+    }
+
+    const safeTid = typeof transferId === "string" ? transferId : "";
+    const sftpParams = extractSftpParams(req.body);
+    const ftpTimeoutMs = resolveConnectTimeoutMs(timeoutSec, 30000);
+    let cancelled = false;
+
+    try {
+      if (direction === "download") {
+        if (!localDir || typeof localDir !== "string") {
+          return res.status(400).json({ success: false, error: "Missing local destination directory" });
+        }
+        const resolvedDir = path.resolve(localDir.trim());
+        const fileName = sanitizeLocalFilename(String(remotePath));
+        const destFile = path.join(resolvedDir, fileName);
+
+        if (protocol === "SFTP") {
+          await withSftpSession(sftpParams, async (sftp, markBroken) => {
+            const stat = await sftp.stat(remotePath);
+            const fileSize = stat.size || 1;
+            const dummyStream = { pauseStream() {}, resumeStream() {}, cancelStream() { cancelled = true; } };
+            if (safeTid) {
+              activeStreams.set(safeTid, {
+                stream: dummyStream,
+                abort: () => {
+                  cancelled = true;
+                  markBroken();
+                  fs.promises.unlink(destFile).catch(() => {});
+                  sftp.end().catch(() => {});
+                },
+              });
+            }
+            try {
+              await sftpFastDownloadFile(sftp, remotePath, destFile, safeTid, fileSize);
+            } catch (err) {
+              markBroken();
+              if (cancelled) fs.promises.unlink(destFile).catch(() => {});
+              throw err;
+            }
+          });
+        } else {
+          const client = new ftp.Client(ftpTimeoutMs);
+          try {
+            await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
+            const size = (await client.size(remotePath).catch(() => 0)) || 1;
+            if (safeTid) {
+              transferProgress.set(safeTid, { loaded: 0, total: size, paused: false });
+              client.trackProgress((info) => {
+                transferProgress.set(safeTid, { loaded: info.bytesOverall, total: size, paused: false });
+              });
+              activeStreams.set(safeTid, {
+                stream: { pauseStream() {}, resumeStream() {}, cancelStream() { cancelled = true; } },
+                abort: () => {
+                  cancelled = true;
+                  fs.promises.unlink(destFile).catch(() => {});
+                  client.close();
+                },
+              });
+            }
+            await client.downloadTo(destFile, remotePath);
+          } finally {
+            client.trackProgress();
+            client.close();
+          }
+        }
+
+        if (safeTid) {
+          transferProgress.delete(safeTid);
+          activeStreams.delete(safeTid);
+        }
+        return res.json({ success: true, localFile: destFile, fileName });
+      }
+
+      // direction === "upload"
+      if (!localPath || typeof localPath !== "string") {
+        return res.status(400).json({ success: false, error: "Missing local source file" });
+      }
+      const resolvedSrc = path.resolve(localPath.trim());
+      const srcStat = await fs.promises.stat(resolvedSrc);
+      if (!srcStat.isFile()) {
+        return res.status(400).json({ success: false, error: "Selected local path is not a file" });
+      }
+
+      if (protocol === "SFTP") {
+        await withSftpSession(sftpParams, async (sftp, markBroken) => {
+          const dummyStream = { pauseStream() {}, resumeStream() {}, cancelStream() { cancelled = true; } };
+          if (safeTid) {
+            activeStreams.set(safeTid, {
+              stream: dummyStream,
+              abort: () => {
+                cancelled = true;
+                markBroken();
+                sftp.end().catch(() => {});
+              },
+            });
+          }
+          try {
+            await sftpFastUploadFile(sftp, resolvedSrc, remotePath, safeTid, srcStat.size || 1);
+          } catch (err) {
+            markBroken();
+            throw err;
+          }
+        });
+      } else {
+        const client = new ftp.Client(ftpTimeoutMs);
+        try {
+          await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
+          const total = srcStat.size || 1;
+          if (safeTid) {
+            transferProgress.set(safeTid, { loaded: 0, total, paused: false });
+            client.trackProgress((info) => {
+              transferProgress.set(safeTid, { loaded: info.bytesOverall, total, paused: false });
+            });
+            activeStreams.set(safeTid, {
+              stream: { pauseStream() {}, resumeStream() {}, cancelStream() { cancelled = true; } },
+              abort: () => {
+                cancelled = true;
+                client.close();
+              },
+            });
+          }
+          await client.uploadFrom(resolvedSrc, remotePath);
+        } finally {
+          client.trackProgress();
+          client.close();
+        }
+      }
+
+      if (safeTid) {
+        transferProgress.delete(safeTid);
+        activeStreams.delete(safeTid);
+      }
+      return res.json({ success: true, bytes: srcStat.size });
+    } catch (err: any) {
+      if (safeTid) {
+        transferProgress.delete(safeTid);
+        activeStreams.delete(safeTid);
+      }
+      return res.json({ success: false, error: cancelled ? "传输已取消" : err.message });
+    }
+  });
+
+  // 0.1 FTP / SFTP Download (browser download fallback)
   app.post("/api/ftp/download", async (req, res) => {
-    const { protocol, host, port, user, password, remotePath, transferId } = req.body;
+    const { protocol, host, port, user, password, timeoutSec, remotePath, transferId } = req.body;
     if (!host || !remotePath) return res.status(400).json({ success: false, error: "Missing required fields" });
 
-    const localFileName = `download_${transferId || Date.now()}_${path.basename(remotePath)}`;
+    cleanupExpiredDownloadTokens();
+    const token = crypto.randomUUID();
+    const safeTransferId = sanitizeTransferId(typeof transferId === "string" && transferId ? transferId : token);
+    const safeBaseName = path.basename(String(remotePath)).replace(/[^a-zA-Z0-9._-]/g, "_") || "download.bin";
+    const localFileName = `download_${safeTransferId}_${safeBaseName}`;
     const localPath = path.join(os.tmpdir(), localFileName);
-    
+
+    let ws: fs.WriteStream | null = null;
     try {
       let fileSize = 100;
       let abortFn = () => {};
 
       if (protocol === "SFTP") {
-        const sftp = new SftpClient();
-        await sftp.connect({ host, port: parseInt(port) || 22, username: user || "anonymous", password: password || "", readyTimeout: 5000 });
-        const stat = await sftp.stat(remotePath);
-        fileSize = stat.size || 100;
-        
-        const pStream = new PausableStream(transferId || "", fileSize);
-        abortFn = () => { sftp.end(); };
-        if (transferId) activeStreams.set(transferId, { stream: pStream, abort: abortFn });
+        await withSftpSession(extractSftpParams(req.body), async (sftp, markBroken) => {
+          const stat = await sftp.stat(remotePath);
+          fileSize = stat.size || 100;
 
-        const ws = fs.createWriteStream(localPath);
-        pStream.pipe(ws);
-        
-        const getPromise = sftp.get(remotePath, pStream);
-        
-        await new Promise<void>((resolve, reject) => {
-          ws.on('finish', resolve);
-          ws.on('error', reject);
-          pStream.on('error', reject);
+          if (transferId) {
+            activeStreams.set(transferId, {
+              stream: { pauseStream() {}, resumeStream() {}, cancelStream() {} },
+              abort: () => {
+                markBroken();
+                fs.promises.unlink(localPath).catch(() => {});
+                sftp.end().catch(() => {});
+              },
+            });
+          }
+          try {
+            await sftpFastDownloadFile(sftp, remotePath, localPath, transferId || "", fileSize);
+          } catch (err) {
+            markBroken();
+            throw err;
+          }
         });
-        
-        await getPromise;
-        await sftp.end();
       } else {
-        const client = new ftp.Client();
-        await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
-        const size = await client.size(remotePath);
-        fileSize = size || 100;
-        
-        const pStream = new PausableStream(transferId || "", fileSize);
-        abortFn = () => { client.close(); };
-        if (transferId) activeStreams.set(transferId, { stream: pStream, abort: abortFn });
+        const client = new ftp.Client(resolveConnectTimeoutMs(timeoutSec, 30000));
+        try {
+          await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
+          const size = await client.size(remotePath);
+          fileSize = size || 100;
 
-        const ws = fs.createWriteStream(localPath);
-        pStream.pipe(ws);
+          const pStream = new PausableStream(transferId || "", fileSize);
+          ws = fs.createWriteStream(localPath, { highWaterMark: SFTP_HIGH_WATER_MARK });
+          abortFn = () => {
+            ws?.destroy();
+            client.close();
+          };
+          if (transferId) activeStreams.set(transferId, { stream: pStream, abort: abortFn });
 
-        await client.downloadTo(pStream, remotePath);
-        client.close();
+          const wsDone = new Promise<void>((resolve, reject) => {
+            ws!.on("finish", resolve);
+            ws!.on("error", reject);
+            pStream.on("error", reject);
+          });
+          pStream.pipe(ws);
+
+          await client.downloadTo(pStream, remotePath);
+          await wsDone;
+        } finally {
+          client.close();
+        }
       }
-      
+
       if (transferId) {
         transferProgress.delete(transferId);
         activeStreams.delete(transferId);
       }
-      return res.json({ success: true, fileId: localFileName, fileName: path.basename(remotePath) });
+      const originalName = path.basename(String(remotePath)) || safeBaseName;
+      ftpDownloadTokens.set(token, { filePath: localPath, fileName: originalName, createdAt: Date.now() });
+      return res.json({ success: true, fileId: token, fileName: originalName });
     } catch (err: any) {
       console.error("Download error:", err);
+      ws?.destroy();
       if (transferId) {
         transferProgress.delete(transferId);
         activeStreams.delete(transferId);
       }
-      if (fs.existsSync(localPath)) fs.unlinkSync(localPath);
+      fs.promises.unlink(localPath).catch(() => {});
       return res.json({ success: false, error: err.message });
     }
   });
 
-  // 0.35 Serve downloaded file to browser
+  // 0.35 Serve downloaded file to browser (strictly via server-issued token)
   app.get("/api/ftp/serve", (req, res) => {
     const fileId = req.query.fileId as string;
-    const fileName = req.query.fileName as string;
-    if (!fileId || !fileName) return res.status(400).send("Missing parameters");
-    
-    const localPath = path.join(os.tmpdir(), fileId);
-    if (fs.existsSync(localPath)) {
-      res.download(localPath, fileName, (err) => {
-        if (!err) {
-          fs.unlink(localPath, () => {}); // Cleanup after successful download
-        }
-      });
-    } else {
-      res.status(404).send("File not found or expired");
+    if (!fileId) return res.status(400).send("Missing parameters");
+
+    const entry = ftpDownloadTokens.get(fileId);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      return res.status(404).send("File not found or expired");
     }
+
+    res.download(entry.filePath, entry.fileName, (err) => {
+      if (!err) {
+        ftpDownloadTokens.delete(fileId);
+        fs.unlink(entry.filePath, () => {});
+      }
+    });
   });
 
   // 0.15 FTP / SFTP Transfer Progress
@@ -300,7 +796,7 @@ async function startServer() {
 
   // 0.2 FTP / SFTP Upload
   app.post("/api/ftp/upload", upload.single('file'), async (req, res) => {
-    const { protocol, host, port, user, password, remotePath, transferId } = req.body;
+    const { protocol, host, port, user, password, timeoutSec, remotePath, transferId } = req.body;
     const file = req.file;
     if (!host || !remotePath || !file) return res.status(400).json({ success: false, error: "Missing required fields" });
 
@@ -308,45 +804,59 @@ async function startServer() {
       transferProgress.set(transferId, { loaded: 0, total: file.size, paused: false });
     }
 
+    let rs: fs.ReadStream | null = null;
     try {
       let abortFn = () => {};
 
       if (protocol === "SFTP") {
-        const sftp = new SftpClient();
-        await sftp.connect({ host, port: parseInt(port) || 22, username: user || "anonymous", password: password || "", readyTimeout: 5000 });
-        
-        const pStream = new PausableStream(transferId || "", file.size);
-        abortFn = () => { sftp.end(); };
-        if (transferId) activeStreams.set(transferId, { stream: pStream, abort: abortFn });
-
-        const rs = fs.createReadStream(file.path);
-        rs.pipe(pStream);
-
-        await sftp.put(pStream, remotePath);
-        await sftp.end();
+        await withSftpSession(extractSftpParams(req.body), async (sftp, markBroken) => {
+          if (transferId) {
+            activeStreams.set(transferId, {
+              stream: { pauseStream() {}, resumeStream() {}, cancelStream() {} },
+              abort: () => {
+                markBroken();
+                sftp.end().catch(() => {});
+              },
+            });
+          }
+          try {
+            await sftpFastUploadFile(sftp, file.path, remotePath, transferId || "", file.size || 1);
+          } catch (err) {
+            markBroken();
+            throw err;
+          }
+        });
       } else {
-        const client = new ftp.Client();
-        await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
-        
-        const pStream = new PausableStream(transferId || "", file.size);
-        abortFn = () => { client.close(); };
-        if (transferId) activeStreams.set(transferId, { stream: pStream, abort: abortFn });
+        const client = new ftp.Client(resolveConnectTimeoutMs(timeoutSec, 30000));
+        try {
+          await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
 
-        const rs = fs.createReadStream(file.path);
-        rs.pipe(pStream);
+          const pStream = new PausableStream(transferId || "", file.size);
+          rs = fs.createReadStream(file.path, { highWaterMark: SFTP_HIGH_WATER_MARK });
+          abortFn = () => {
+            rs?.destroy();
+            client.close();
+          };
+          if (transferId) activeStreams.set(transferId, { stream: pStream, abort: abortFn });
 
-        await client.uploadFrom(pStream, remotePath);
-        client.close();
+          rs.on("error", (err) => pStream.destroy(err));
+          rs.pipe(pStream);
+
+          await client.uploadFrom(pStream, remotePath);
+        } finally {
+          client.close();
+        }
       }
-      
-      fs.unlinkSync(file.path);
+
+      fs.promises.unlink(file.path).catch(() => {});
       if (transferId) {
         transferProgress.delete(transferId);
         activeStreams.delete(transferId);
       }
       return res.json({ success: true, message: "文件上传成功" });
     } catch (err: any) {
-      if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      rs?.destroy();
+      fs.promises.unlink(file.path).catch(() => {});
       if (transferId) {
         transferProgress.delete(transferId);
         activeStreams.delete(transferId);
@@ -357,17 +867,16 @@ async function startServer() {
 
   // 0.25 FTP / SFTP Delete File
   app.post("/api/ftp/delete", async (req, res) => {
-    const { protocol, host, port, user, password, remotePath } = req.body;
+    const { protocol, host, port, user, password, timeoutSec, remotePath } = req.body;
     if (!host || !remotePath) return res.status(400).json({ success: false, error: "Missing required fields" });
 
     try {
       if (protocol === "SFTP") {
-        const sftp = new SftpClient();
-        await sftp.connect({ host, port: parseInt(port) || 22, username: user || "anonymous", password: password || "", readyTimeout: 5000 });
-        await sftp.delete(remotePath);
-        await sftp.end();
+        await withSftpSession(extractSftpParams(req.body), (sftp) =>
+          sftp.delete(remotePath)
+        );
       } else {
-        const client = new ftp.Client();
+        const client = new ftp.Client(resolveConnectTimeoutMs(timeoutSec, 30000));
         await client.access({ host, port: parseInt(port) || 21, user: user || "anonymous", password: password || "", secure: false });
         await client.remove(remotePath);
         client.close();
@@ -394,15 +903,26 @@ async function startServer() {
   });
 
   app.post("/api/tftp/cancel", (req, res) => {
-    const { file } = req.body;
-    if (!file) return res.status(400).json({ success: false, error: "Missing file name" });
-    
-    const reqObj = activeTftpTransfers.get(file);
-    if (reqObj) {
+    const { id, file } = req.body;
+    const key = id || file;
+    if (!key) return res.status(400).json({ success: false, error: "Missing transfer identifier" });
+
+    let matchedKey: string | null = activeTftpTransfers.has(key) ? key : null;
+    if (!matchedKey && file) {
+      for (const k of activeTftpTransfers.keys()) {
+        if (k.endsWith(`:${file}`)) {
+          matchedKey = k;
+          break;
+        }
+      }
+    }
+
+    const reqObj = matchedKey ? activeTftpTransfers.get(matchedKey) : null;
+    if (reqObj && matchedKey) {
       try {
         reqObj.abort("Transfer cancelled by server");
-        tftpEvents.emit("log", `[WARNING] Transfer for ${file} was forcefully cancelled.`);
-        activeTftpTransfers.delete(file);
+        tftpEvents.emit("log", `[WARNING] Transfer for ${file || matchedKey} was forcefully cancelled.`);
+        activeTftpTransfers.delete(matchedKey);
         return res.json({ success: true });
       } catch (err: any) {
         return res.json({ success: false, error: err.message });
@@ -413,32 +933,43 @@ async function startServer() {
 
   app.post("/api/tftp/start", (req, res) => {
     const { root } = req.body;
+    if (!root || typeof root !== "string" || !root.trim()) {
+      return res.status(400).json({ success: false, error: "TFTP root directory is required" });
+    }
     if (tftpServer) {
       return res.json({ success: false, error: "TFTP Server is already running" });
     }
     try {
-      if (!fs.existsSync(root)) {
-        fs.mkdirSync(root, { recursive: true });
+      const safeRoot = path.resolve(root.trim());
+      if (!fs.existsSync(safeRoot)) {
+        fs.mkdirSync(safeRoot, { recursive: true });
       }
-      
+
       tftpServer = tftp.createServer({
         host: "0.0.0.0",
         port: 69,
-        root: root,
+        root: safeRoot,
         denyPUT: false
       }, (req: any, res: any) => {
         req._listenerCalled = true;
-        const clientIP = req.stats.remoteAddress;
+        const clientIP = req.stats?.remoteAddress || "unknown";
         const file = req.file;
         const method = req.method;
-        const filename = path.join(root, file);
+        const filename = isSafePathWithinRoot(safeRoot, String(file || ""));
 
-        activeTftpTransfers.set(file, req);
+        if (!filename) {
+          tftpEvents.emit("log", `[SECURITY] Blocked invalid TFTP path from ${clientIP}: ${file}`);
+          req.abort("Invalid file path");
+          return;
+        }
+
+        const transferKey = `${clientIP}:${Date.now()}:${file}`;
+        activeTftpTransfers.set(transferKey, req);
 
         tftpEvents.emit("log", `[REQUEST] ${clientIP} requested ${method} /${file}`);
 
         let transferred = 0;
-        let startTime = Date.now();
+        const startTime = Date.now();
         let lastEmit = Date.now();
 
         const emitProgress = (done = false, force = false) => {
@@ -447,8 +978,9 @@ async function startServer() {
           lastEmit = now;
           const elapsed = (now - startTime) / 1000;
           const speed = elapsed > 0 ? transferred / elapsed : 0;
-          
+
           tftpEvents.emit("progress", {
+            id: transferKey,
             file,
             direction: method === 'GET' ? 'download' : 'upload',
             transferred,
@@ -462,7 +994,7 @@ async function startServer() {
             if (error) {
               req.abort(error.message);
               tftpEvents.emit("log", `[ERROR] GET ${file} failed: ${error.message}`);
-              activeTftpTransfers.delete(file);
+              activeTftpTransfers.delete(transferKey);
               return;
             }
             res.setSize(stats.size);
@@ -474,12 +1006,12 @@ async function startServer() {
             rs.on("error", (err: Error) => {
               req.abort(err.message);
               tftpEvents.emit("log", `[ERROR] GET ${file} stream error: ${err.message}`);
-              activeTftpTransfers.delete(file);
+              activeTftpTransfers.delete(transferKey);
             });
             res.on("finish", () => {
               emitProgress(true, true);
               tftpEvents.emit("log", `[SUCCESS] GET ${file} finished (${transferred} bytes)`);
-              activeTftpTransfers.delete(file);
+              activeTftpTransfers.delete(transferKey);
             });
             rs.pipe(res);
           });
@@ -493,12 +1025,17 @@ async function startServer() {
           req.on("end", () => {
             emitProgress(true, true);
             tftpEvents.emit("log", `[SUCCESS] PUT ${file} finished (${transferred} bytes)`);
-            activeTftpTransfers.delete(file);
+            activeTftpTransfers.delete(transferKey);
           });
           req.on("error", (error: any) => {
             tftpEvents.emit("log", `[ERROR] PUT ${file} failed: ${error.message}`);
             ws.destroy();
-            activeTftpTransfers.delete(file);
+            activeTftpTransfers.delete(transferKey);
+          });
+          ws.on("error", (error: any) => {
+            tftpEvents.emit("log", `[ERROR] PUT ${file} write failed: ${error.message}`);
+            req.abort(error.message);
+            activeTftpTransfers.delete(transferKey);
           });
           req.pipe(ws);
         }
@@ -509,7 +1046,7 @@ async function startServer() {
       });
 
       tftpServer.listen();
-      tftpEvents.emit("log", `[INFO] TFTP Server started on port 69, root directory: ${root}`);
+      tftpEvents.emit("log", `[INFO] TFTP Server started on port 69, root directory: ${safeRoot}`);
       return res.json({ success: true });
     } catch (err: any) {
       tftpServer = null;
@@ -555,8 +1092,8 @@ async function startServer() {
   app.post("/api/ping", async (req, res) => {
     const { target, protocol, port } = req.body;
     
-    if (!target) {
-      return res.status(400).json({ error: "Target is required" });
+    if (!isSafeTarget(target)) {
+      return res.status(400).json({ error: "Invalid or missing target" });
     }
 
     if (protocol === "icmp") {
@@ -585,7 +1122,7 @@ async function startServer() {
         res.json({ 
           alive: true, 
           time, 
-          output: `TCP connection to ${target}:${port} successful\\nTime: ${time}ms` 
+          output: `TCP connection to ${target}:${port} successful\nTime: ${time}ms` 
         });
       })
       .on("error", (e) => {
@@ -613,7 +1150,7 @@ async function startServer() {
             if (_handled) return;
             _handled = true;
             client.close();
-            res.json({ alive: true, time: null, output: `UDP packet sent to ${target}:${port}\\n(Note: UDP is stateless, lack of error implies packet was transmitted but does not guarantee receipt)` });
+            res.json({ alive: true, time: null, output: `UDP packet sent to ${target}:${port}\n(Note: UDP is stateless, lack of error implies packet was transmitted but does not guarantee receipt)` });
          }, 1000);
 
          client.on('error', (err) => {
@@ -630,7 +1167,7 @@ async function startServer() {
             clearTimeout(timeout);
             const time = Date.now() - start;
             client.close();
-            res.json({ alive: true, time, output: `UDP reply received from ${target}:${port}\\nTime: ${time}ms\\nData: ${msg.byteLength} bytes` });
+            res.json({ alive: true, time, output: `UDP reply received from ${target}:${port}\nTime: ${time}ms\nData: ${msg.byteLength} bytes` });
          });
 
          client.send(message, parseInt(port) || 80, target, (err) => {
@@ -656,9 +1193,9 @@ async function startServer() {
     const { targets, ports } = req.body; // accept targets array now
     // Fallback if 'target' is used
     const actualTargets = Array.isArray(targets) ? targets : (req.body.target ? [req.body.target] : []);
-    
-    if (actualTargets.length === 0 || !ports || !Array.isArray(ports)) {
-       return res.status(400).json({ error: "Targets and ports array are required" });
+    const validation = validatePortScanInput(actualTargets, ports);
+    if (!validation.valid || !validation.targets || !validation.ports) {
+      return res.status(400).json({ error: validation.error || "Invalid scan input" });
     }
 
     const results: any[] = [];
@@ -684,8 +1221,8 @@ async function startServer() {
 
     // Prepare all tasks
     const tasks: {target: string, port: number}[] = [];
-    for (const t of actualTargets) {
-      for (const p of ports) {
+    for (const t of validation.targets) {
+      for (const p of validation.ports) {
         tasks.push({ target: t, port: p });
       }
     }
@@ -771,8 +1308,13 @@ async function startServer() {
       const { ip } = req.params;
       const { source } = req.query;
 
+      if (!ip || net.isIP(ip) === 0) {
+        return res.status(400).json({ error: "Invalid IP address" });
+      }
+      const encodedIp = encodeURIComponent(ip);
+
       if (source === 'ip38') {
-          const response = await fetch(`http://www.ip38.com/ip.php?ip=${ip}`);
+          const response = await fetch(`http://www.ip38.com/ip.php?ip=${encodedIp}`, { signal: AbortSignal.timeout(5000) });
           const text = await response.text();
           const match = text.match(/<h1>iP地址\s*<mark>[^<]+<\/mark>\s*查询结果：<span class="region">([^<]+)<\/span><\/h1>/i);
           if (match) {
@@ -796,7 +1338,7 @@ async function startServer() {
       }
 
       // Default to ip-api
-      const response = await fetch(`http://ip-api.com/json/${ip}?lang=zh-CN`);
+      const response = await fetch(`http://ip-api.com/json/${encodedIp}?lang=zh-CN`, { signal: AbortSignal.timeout(5000) });
       const data = await response.json();
       res.json(data);
     } catch (err: any) {
@@ -917,21 +1459,32 @@ async function startServer() {
   // 6. TraceRoute / MTR (Parallel Ping fallback)
   app.get("/api/traceroute", async (req, res) => {
     const target = req.query.target as string;
-    if (!target) return res.status(400).json({ error: "Target required" });
+    if (!isSafeTarget(target)) return res.status(400).json({ error: "Invalid or missing target" });
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
     
+    let clientClosed = false;
+    const activeProcs = new Set<ReturnType<typeof spawn>>();
+    req.on("close", () => {
+      clientClosed = true;
+      for (const proc of activeProcs) {
+        try { proc.kill(); } catch {}
+      }
+      activeProcs.clear();
+    });
+
     res.write(`data: ${JSON.stringify({ type: 'pid', pid: 1 })}\n\n`);
     res.write(`data: ${JSON.stringify({ type: 'destination', destination: target })}\n\n`);
 
     let reached = false;
+    let resolveFailed = false;
     let maxHopReached = 30;
     
     // Send in batches of 5 to avoid dropping
     for (let batchStart = 1; batchStart <= 30; batchStart += 5) {
-       if (res.writableEnded || reached) break;
+       if (clientClosed || res.writableEnded || reached || resolveFailed) break;
        
        const promises = [];
        for (let i = 0; i < 5; i++) {
@@ -945,15 +1498,19 @@ async function startServer() {
                    ? ['-n', '1', '-4', '-i', ttl.toString(), '-w', '1000', target] 
                    : ['-c', '1', '-4', '-t', ttl.toString(), '-W', '1', target];
                const p = spawn('ping', spawnArgs);
+               activeProcs.add(p);
                
-               let output = '';
-               p.stdout.on('data', (d: any) => output += d.toString());
-               p.stderr.on('data', (d: any) => output += d.toString());
+               const chunks: Buffer[] = [];
+               p.stdout.on('data', (d: Buffer) => chunks.push(Buffer.from(d)));
+               p.stderr.on('data', (d: Buffer) => chunks.push(Buffer.from(d)));
                
                p.on('close', (code: any) => {
-                   if (res.writableEnded) { resolve(); return; }
+                   activeProcs.delete(p);
+                   if (clientClosed || res.writableEnded || resolveFailed) { resolve(); return; }
+                   const output = decodeCommandOutput(Buffer.concat(chunks));
                    
-                   if (/(Name or service not known|bad address|unknown host|Temporary failure)/i.test(output)) {
+                   if (/(Name or service not known|bad address|unknown host|Temporary failure|Ping 请求找不到主机|could not find host)/i.test(output)) {
+                       resolveFailed = true;
                        res.write(`data: ${JSON.stringify({ type: 'error', error: 'Failed to resolve target: ' + target })}\n\n`);
                        res.end();
                        resolve(); return;
@@ -965,9 +1522,6 @@ async function startServer() {
                    let rtt = '';
 
                    if (isWin) {
-                       const ips = output.match(/([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})/g);
-                       // First IP is usually the target being pinged. The second might be the hop.
-                       // Looking for lines containing IP and either "TTL", "time", "时间", "过期"
                        const lines = output.split('\n');
                        for (const line of lines) {
                            if (/([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})/.test(line)) {
@@ -1014,7 +1568,8 @@ async function startServer() {
                });
                
                p.on('error', () => {
-                   if (!res.writableEnded) {
+                   activeProcs.delete(p);
+                   if (!clientClosed && !res.writableEnded) {
                        res.write(`data: ${JSON.stringify({ type: 'hop', hop: { hop: ttl, ip: '*', rtt1: '*' } })}\n\n`);
                    }
                    resolve();
@@ -1025,7 +1580,7 @@ async function startServer() {
        await Promise.all(promises);
     }
 
-    if (!res.writableEnded) {
+    if (!clientClosed && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ type: 'close', code: 0, maxHopReached })}\n\n`);
         res.end();
     }
@@ -1033,25 +1588,39 @@ async function startServer() {
 
   // 7. Continuous Ping Stream Endpoint
   app.get("/api/ping-stream", (req, res) => {
-    const target = req.query.target as string || "8.8.8.8";
+    const rawTarget = (req.query.target as string) || "8.8.8.8";
+    if (!isSafeTarget(rawTarget)) {
+      return res.status(400).json({ error: "Invalid target" });
+    }
+    const target = rawTarget.trim();
     const protocol = req.query.protocol as string || "icmp";
-    const port = parseInt(req.query.port as string) || 80;
-    const packetSizeStr = req.query.size as string || "56";
-    const speedMs = parseInt(req.query.speed as string) || 1000;
-    const count = parseInt(req.query.count as string) || 5;
+    const port = Math.min(Math.max(parseInt(req.query.port as string, 10) || 80, 1), 65535);
+    const packetSizeNum = Math.min(Math.max(parseInt(req.query.size as string, 10) || 56, 1), 65500);
+    const packetSizeStr = String(packetSizeNum);
+    const speedMs = Math.min(Math.max(parseInt(req.query.speed as string, 10) || 1000, 50), 60000);
+    const count = Math.min(Math.max(parseInt(req.query.count as string, 10) || 5, 1), 1000);
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
 
     let clientClosed = false;
+    let nextTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeChild: ReturnType<typeof spawn> | null = null;
     req.on("close", () => {
         clientClosed = true;
+        if (nextTimer) {
+          clearTimeout(nextTimer);
+          nextTimer = null;
+        }
+        if (activeChild) {
+          try { activeChild.kill(); } catch {}
+          activeChild = null;
+        }
     });
 
     if (protocol === "icmp") {
-        let sizeArg = packetSizeStr;
-        if (!/^\d+$/.test(sizeArg)) sizeArg = "56";
+        const sizeArg = packetSizeStr;
         const isWin = process.platform === "win32";
         
         let currentCount = 0;
@@ -1065,15 +1634,19 @@ async function startServer() {
              }
              currentCount++;
              const seq = currentCount;
-             let spawnArgs = isWin 
+             const spawnArgs = isWin 
                  ? ['-n', '1', '-l', sizeArg, '-w', '1000', target] 
                  : ['-c', '1', '-W', '1', '-s', sizeArg, target];
                  
              const p = spawn('ping', spawnArgs);
-             let out = '';
-             p.stdout.on('data', (d: any) => out += d.toString());
-             p.stderr.on('data', (d: any) => out += d.toString());
+             activeChild = p;
+             const chunks: Buffer[] = [];
+             p.stdout.on('data', (d: Buffer) => chunks.push(Buffer.from(d)));
+             p.stderr.on('data', (d: Buffer) => chunks.push(Buffer.from(d)));
              p.on('close', (code: any) => {
+                 if (activeChild === p) activeChild = null;
+                 if (clientClosed || res.writableEnded) return;
+                 const out = decodeCommandOutput(Buffer.concat(chunks));
                  let alive = false;
                  let latency = '';
                  const lowerOut = out.toLowerCase();
@@ -1090,11 +1663,13 @@ async function startServer() {
                  
                  res.write(`data: ${JSON.stringify({ type: 'output', line: formattedLine, alive })}\n\n`);
                  
-                 setTimeout(doPing, speedMs);
+                 nextTimer = setTimeout(doPing, speedMs);
              });
              p.on('error', (err: any) => {
+                 if (activeChild === p) activeChild = null;
+                 if (clientClosed || res.writableEnded) return;
                  res.write(`data: ${JSON.stringify({ type: 'error', line: `Error seq=${seq}: ${err.message}` })}\n\n`);
-                 setTimeout(doPing, speedMs);
+                 nextTimer = setTimeout(doPing, speedMs);
              });
         };
         doPing();
@@ -1118,22 +1693,25 @@ async function startServer() {
                  sock.setTimeout(timeoutLimit);
                  sock.on("connect", () => {
                      if (handled) return; handled = true;
+                     sock.destroy();
+                     if (clientClosed || res.writableEnded) return;
                      const time = Date.now() - start;
                      res.write(`data: ${JSON.stringify({ type: 'output', alive: true, line: `Connected to ${target}:${port} tcp_seq=${currentCount} time=${time} ms` })}\n\n`);
-                     sock.destroy();
-                     setTimeout(doPing, Math.max(0, speedMs - time));
+                     nextTimer = setTimeout(doPing, Math.max(0, speedMs - time));
                  });
                  sock.on("error", (e) => {
                      if (handled) return; handled = true;
-                     res.write(`data: ${JSON.stringify({ type: 'error', alive: false, line: `TCP Request Error to ${target}:${port} seq=${currentCount}: ${e.message}` })}\n\n`);
                      sock.destroy();
-                     setTimeout(doPing, speedMs);
+                     if (clientClosed || res.writableEnded) return;
+                     res.write(`data: ${JSON.stringify({ type: 'error', alive: false, line: `TCP Request Error to ${target}:${port} seq=${currentCount}: ${e.message}` })}\n\n`);
+                     nextTimer = setTimeout(doPing, speedMs);
                  });
                  sock.on("timeout", () => {
                      if (handled) return; handled = true;
-                     res.write(`data: ${JSON.stringify({ type: 'error', alive: false, line: `TCP Request Timeout to ${target}:${port} seq=${currentCount}` })}\n\n`);
                      sock.destroy();
-                     setTimeout(doPing, speedMs);
+                     if (clientClosed || res.writableEnded) return;
+                     res.write(`data: ${JSON.stringify({ type: 'error', alive: false, line: `TCP Request Timeout to ${target}:${port} seq=${currentCount}` })}\n\n`);
+                     nextTimer = setTimeout(doPing, speedMs);
                  });
                  sock.connect(port, target);
              } else {
@@ -1147,29 +1725,33 @@ async function startServer() {
                      const timeoutLimit = Math.max(1000, speedMs);
                      const timeout = setTimeout(() => {
                         if (handled) return; handled = true;
-                        res.write(`data: ${JSON.stringify({ type: 'output', alive: false, line: `UDP request sent to ${target}:${port} seq=${currentCount} (No reply implies timeout)` })}\n\n`);
                         client.close();
-                        setTimeout(doPing, speedMs);
+                        if (clientClosed || res.writableEnded) return;
+                        res.write(`data: ${JSON.stringify({ type: 'output', alive: false, line: `UDP request sent to ${target}:${port} seq=${currentCount} (No reply implies timeout)` })}\n\n`);
+                        nextTimer = setTimeout(doPing, speedMs);
                      }, timeoutLimit);
 
                      client.on('error', (err) => {
                         if (handled) return; handled = true;
                         clearTimeout(timeout); client.close();
+                        if (clientClosed || res.writableEnded) return;
                         res.write(`data: ${JSON.stringify({ type: 'error', alive: false, line: `UDP Error: ${err.message}` })}\n\n`);
-                        setTimeout(doPing, speedMs);
+                        nextTimer = setTimeout(doPing, speedMs);
                      });
                      client.on('message', (msg) => {
                         if (handled) return; handled = true;
-                        clearTimeout(timeout); const time = Date.now() - start;
+                        clearTimeout(timeout); client.close();
+                        if (clientClosed || res.writableEnded) return;
+                        const time = Date.now() - start;
                         res.write(`data: ${JSON.stringify({ type: 'output', alive: true, line: `Reply from ${target}:${port} (UDP) seq=${currentCount} time=${time} ms bytes=${msg.byteLength}` })}\n\n`);
-                        client.close();
-                        setTimeout(doPing, Math.max(0, speedMs - time));
+                        nextTimer = setTimeout(doPing, Math.max(0, speedMs - time));
                      });
                      client.send(message, port, target, (err) => {
                         if (err && !handled) {
                             handled = true; clearTimeout(timeout); client.close();
+                            if (clientClosed || res.writableEnded) return;
                             res.write(`data: ${JSON.stringify({ type: 'error', alive: false, line: `UDP Send Error: ${err.message}` })}\n\n`);
-                            setTimeout(doPing, speedMs);
+                            nextTimer = setTimeout(doPing, speedMs);
                         }
                      });
                  }).catch(e => {
@@ -1220,14 +1802,7 @@ async function startServer() {
               try {
                   // Capture binary buffer directly without chcp to avoid cmd.exe parsing errors
                   const buffer = execSync('netsh wlan show networks mode=bssid', { maxBuffer: 1024 * 1024 });
-                  let output = buffer.toString('utf-8');
-                  // If it contains the replacement character, it's likely GBK
-                  if (output.includes('')) {
-                      output = iconv.decode(buffer, 'cp936');
-                  } else {
-                      // Try cp936 anyway as English ASCII is valid in cp936, protecting against invisible mangling
-                      output = iconv.decode(buffer, 'cp936');
-                  }
+                  const output = decodeCommandOutput(buffer);
                   
                   const lines = output.split('\n');
                   const fallbackNetworks: any[] = [];
@@ -1387,9 +1962,17 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  const HOST = process.env.HOST || "127.0.0.1";
+  return new Promise<{ port: number; server: ReturnType<typeof app.listen> }>((resolve, reject) => {
+    const server = app.listen(PORT, HOST, () => {
+      console.log(`Server running on http://${HOST}:${PORT}`);
+      resolve({ port: PORT, server });
+    });
+    server.on("error", (err) => {
+      console.error("Failed to bind server port:", err);
+      reject(err);
+    });
   });
 }
 
-startServer();
+export const serverReady = startServer();

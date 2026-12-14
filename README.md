@@ -1,6 +1,6 @@
 # Network Toolkit (网络运维工具箱)
 
-![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20WeChat-lightgrey.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
@@ -14,8 +14,8 @@ Network Toolkit 是一款极简、现代化的全栈网络诊断、运维辅助�
 
 无需配置开发环境，您可以直接前往 GitHub Releases 下载官方预编译好的最新版本：
 
-- 🚀 **最新版本发布页**：[Network Toolkit v1.4.0 Release](https://github.com/klftb/Network-Toolkit/releases/tag/v1.4.0)
-- 📥 **Windows 安装包直接下载**：[Network.Toolkit.Setup.1.4.0.exe](https://github.com/klftb/Network-Toolkit/releases/download/v1.4.0/Network.Toolkit.Setup.1.4.0.exe) (~95 MB)
+- 🚀 **最新版本发布页**：[Network Toolkit v1.5.0 Release](https://github.com/klftb/Network-Toolkit/releases/tag/v1.5.0)
+- 📥 **Windows 安装包直接下载**：[Network.Toolkit.Setup.1.5.0.exe](https://github.com/klftb/Network-Toolkit/releases/download/v1.5.0/Network.Toolkit.Setup.1.5.0.exe) (~95 MB)
 
 ---
 

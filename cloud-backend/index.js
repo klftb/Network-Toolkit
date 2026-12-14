@@ -19,12 +19,21 @@ app.get('/', (req, res) => {
   res.send('Network Toolkit Cloud Backend is running.');
 });
 
+function isSafeTarget(target) {
+  if (typeof target !== 'string') return false;
+  const trimmed = target.trim();
+  if (!trimmed || trimmed.length > 253) return false;
+  if (trimmed.startsWith('-')) return false;
+  if (/[\s\0;&|`$<>\\'"()]/.test(trimmed)) return false;
+  return true;
+}
+
 // 1. Ping / TCPing / UDP
 app.post('/api/ping', async (req, res) => {
   const { target, protocol, port } = req.body;
   
-  if (!target) {
-    return res.status(400).json({ error: "Target is required" });
+  if (!isSafeTarget(target)) {
+    return res.status(400).json({ error: "Invalid or missing target" });
   }
 
   if (protocol === "icmp") {
@@ -53,7 +62,7 @@ app.post('/api/ping', async (req, res) => {
       res.json({ 
         alive: true, 
         time, 
-        output: `TCP connection to ${target}:${port} successful\\nTime: ${time}ms` 
+        output: `TCP connection to ${target}:${port} successful\nTime: ${time}ms` 
       });
     })
     .on("error", (e) => {
@@ -78,7 +87,7 @@ app.post('/api/ping', async (req, res) => {
       if (_handled) return;
       _handled = true;
       client.close();
-      res.json({ alive: true, time: null, output: `UDP packet sent to ${target}:${port}\\n(Note: UDP is stateless, lack of error implies packet was transmitted but does not guarantee receipt)` });
+      res.json({ alive: true, time: null, output: `UDP packet sent to ${target}:${port}\n(Note: UDP is stateless, lack of error implies packet was transmitted but does not guarantee receipt)` });
     }, 1000);
 
     client.on('error', (err) => {
@@ -95,7 +104,7 @@ app.post('/api/ping', async (req, res) => {
       clearTimeout(timeout);
       const time = Date.now() - start;
       client.close();
-      res.json({ alive: true, time, output: `UDP reply received from ${target}:${port}\\nTime: ${time}ms\\nData: ${msg.byteLength} bytes` });
+      res.json({ alive: true, time, output: `UDP reply received from ${target}:${port}\nTime: ${time}ms\nData: ${msg.byteLength} bytes` });
     });
 
     client.send(message, parseInt(port) || 80, target, (err) => {
@@ -118,8 +127,13 @@ app.post("/api/portscan", async (req, res) => {
   const { targets, ports } = req.body;
   const actualTargets = Array.isArray(targets) ? targets : (req.body.target ? [req.body.target] : []);
   
-  if (actualTargets.length === 0 || !ports || !Array.isArray(ports)) {
-      return res.status(400).json({ error: "Targets and ports array are required" });
+  if (actualTargets.length === 0 || actualTargets.length > 256 || !ports || !Array.isArray(ports)) {
+      return res.status(400).json({ error: "Valid targets (1-256) and ports array are required" });
+  }
+  const cleanTargets = actualTargets.filter(isSafeTarget);
+  const cleanPorts = ports.map((p) => parseInt(p, 10)).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+  if (cleanTargets.length !== actualTargets.length || cleanPorts.length === 0 || cleanTargets.length * cleanPorts.length > 65536) {
+      return res.status(400).json({ error: "Invalid targets/ports or exceeds probe limit (65536)" });
   }
 
   const results = [];
@@ -144,8 +158,8 @@ app.post("/api/portscan", async (req, res) => {
   };
 
   const tasks = [];
-  for (const t of actualTargets) {
-    for (const p of ports) {
+  for (const t of cleanTargets) {
+    for (const p of cleanPorts) {
       tasks.push({ target: t, port: p });
     }
   }
@@ -180,7 +194,11 @@ app.get("/api/whois", (req, res) => {
 
 // 4. IP Lookup Proxy (avoids 403 from third-party APIs in mini program)
 app.get("/api/iplookup", async (req, res) => {
-  const target = req.query.target || '';
+  const target = String(req.query.target || '').trim();
+  if (target && !isSafeTarget(target)) {
+    return res.status(400).json({ error: 'Invalid target' });
+  }
+  const encodedTarget = encodeURIComponent(target);
   const https = require('https');
   const http = require('http');
 
@@ -205,7 +223,7 @@ app.get("/api/iplookup", async (req, res) => {
 
   // Try ipwho.is first
   let result = await tryApi(
-    `https://ipwho.is/${target}`,
+    `https://ipwho.is/${encodedTarget}`,
     (d) => d.success !== false ? {
       ip: d.ip, country: d.country || '-', region: d.region || '-',
       city: d.city || '-', isp: (d.connection?.org || d.connection?.isp || '-'),
@@ -218,7 +236,7 @@ app.get("/api/iplookup", async (req, res) => {
   // Fallback to ip-api.com
   if (!result) {
     result = await tryApi(
-      `http://ip-api.com/json/${target}?lang=zh-CN`,
+      `http://ip-api.com/json/${encodedTarget}?lang=zh-CN`,
       (d) => d.status === 'success' ? {
         ip: d.query, country: d.country || '-', region: d.regionName || '-',
         city: d.city || '-', isp: d.isp || d.org || '-',

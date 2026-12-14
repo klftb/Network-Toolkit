@@ -32,7 +32,7 @@ export function ExcalidrawTool({ onExportReady }: ToolComponentProps) {
   };
 
   return (
-    <div className="sub-card overflow-hidden min-h-[500px] h-[calc(100vh-140px)] flex flex-col animate-in fade-in slide-in-from-bottom-4 duration-500">
+    <div className="sub-card overflow-hidden min-h-[480px] h-full flex flex-col animate-in fade-in slide-in-from-bottom-4 duration-500">
       <div className="p-6 border-b border-[rgba(0,0,0,0.05)] flex justify-between items-center bg-[rgba(0,0,0,0.02)] shrink-0">
         <div>
           <h2 className="text-[14px] font-[600] text-slate-800 flex items-center gap-2">

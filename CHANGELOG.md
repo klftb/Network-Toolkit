@@ -1,5 +1,22 @@
 # 更新日志 (Changelog)
 
+## [v1.5.0] - 2026-12-03
+
+### ✨ 新特性 (New Features)
+
+- **集成会话翻译助手 (LinguaDirect)**：内置中英双向会话翻译工具，支持文字实时流式互译、按住/点击录音语音转写与翻译、Ctrl+V 粘贴或上传截图识别翻译、商务/自然/口语语气与翻译方向切换，并支持 Google Gemini（含 TTS 语音朗读）与 DeepSeek 双引擎配置。
+
+### 🔐 安全加固 (Security Hardening)
+
+- **密码本本地 AES-GCM 加密存储**：基于主密码通过 PBKDF2-SHA256 派生 AES-GCM-256 密钥加密存储密码记录（自动平滑迁移旧版明文数据），锁定与超时自动锁屏时立即清空内存秘密；密码生成器升级为 `crypto.getRandomValues` 无偏密码学随机生成。
+- **Electron 进程沙箱隔离**：启用 `contextIsolation: true` 与 `nodeIntegration: false`，通过 `preload.cjs` 安全桥接文件保存与目录选择 IPC；桌面端本地服务默认绑定 `127.0.0.1`。
+- **后端路径与参数校验**：FTP 下载改为服务端签发 Token 映射文件消除路径穿越，TFTP 服务校验读写路径限制在根目录内，Ping/Tracert/端口扫描均加入命令参数注入防护与数量上限保护，HTML 报告导出全面进行 HTML 转义。
+
+### 🐛 问题修复 (Bug Fixes)
+
+- **文件传输与历史跳转**：修复 FTP 下载未等待写入流完成落盘问题，支持 TFTP 根目录原生目录选择器与多任务隔离；修复 DNS 与连通性测试历史 `toolId` 匹配问题。
+- **兼容性与体验**：修复中文 Windows 下 Ping/Tracert 输出 GBK 编码乱码、Tracert 导出报告双重转义、Wi-Fi 热力图大图滚动坐标偏移、PublicIP 数据源切换被覆盖，以及按工具独立隔离 `ErrorBoundary`。
+
 ## [v1.4.0] - 2026-09-15
 
 ### ✨ 新特性 (New Features)

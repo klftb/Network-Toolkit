@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Gauge, Download, ArrowDown, ArrowUp, Globe, Server, CheckCircle2, RefreshCw, Activity, Laptop, Wifi, ShieldCheck, ShieldAlert } from 'lucide-react';
 import { downloadReport, cn } from '../lib/utils';
+import { showAppToast } from '../lib/uiPrompt';
 import { addHistory } from '../lib/history';
 import { ToolComponentProps } from '../types';
 
@@ -33,16 +34,16 @@ export function SpeedTest({ onExportReady }: ToolComponentProps) {
         const domesticAlive = (data.results || []).filter((r: any) => r.category === 'domestic' && r.alive).length;
         const globalAlive = (data.results || []).filter((r: any) => r.category === 'global' && r.alive).length;
         addHistory({
-          toolId: 'speedtest-web',
+          toolId: 'speedtest',
           toolName: '常用网站连通性',
           target: '国内外常用网站及云服务',
           summary: `国内畅通 ${domesticAlive}/5，国外及云业务 ${globalAlive}/6`
         });
       } else {
-        alert('无法获取测试数据，请稍后重试');
+        showAppToast('无法获取测试数据，请稍后重试', 'error');
       }
     } catch (err: any) {
-      alert('连接诊断服务端失败: ' + err.message);
+      showAppToast('连接诊断服务端失败: ' + err.message, 'error');
     } finally {
       setWebTesting(false);
     }
@@ -51,7 +52,7 @@ export function SpeedTest({ onExportReady }: ToolComponentProps) {
   const handleExport = () => {
     if (activeTab === 'website') {
       if (webResults.length === 0) {
-        alert('没有连通性检测结果，请先开始诊断。');
+        showAppToast('没有连通性检测结果，请先开始诊断。', 'info');
         return;
       }
       let report = `=== 常用网站与多云业务联通性诊断报告 ===\n` +

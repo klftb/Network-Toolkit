@@ -83,7 +83,16 @@ export function PingTool({ onExportReady }: ToolComponentProps) {
       let successCount = 0;
 
       eventSource.onmessage = (event) => {
-          const data = JSON.parse(event.data);
+          if (activeEventSource.current !== eventSource) {
+              eventSource.close();
+              return;
+          }
+          let data: any;
+          try {
+              data = JSON.parse(event.data);
+          } catch {
+              return;
+          }
           
           if (data.type === 'start') {
               setResults(prev => [...prev, {
@@ -152,8 +161,10 @@ export function PingTool({ onExportReady }: ToolComponentProps) {
           }
       };
       
-      eventSource.onerror = (err) => {
+      eventSource.onerror = () => {
          eventSource.close();
+         if (activeEventSource.current !== eventSource) return;
+         activeEventSource.current = null;
          setLoading(false);
          setResults(prev => [...prev, {
              timestamp: new Date().toLocaleTimeString(),

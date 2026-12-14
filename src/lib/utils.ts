@@ -1,8 +1,21 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { showAppToast } from "./uiPrompt";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
+}
+
+/** Triggers a Blob download and delays URL revocation so Electron DownloadManager can finish reading. */
+export function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 export function ipToLong(ip: string): number {
@@ -28,13 +41,14 @@ export function escapeHtml(text: string): string {
 }
 
 export function generateHtmlReport(title: string, rawContent: string): string {
+  const safeTitle = escapeHtml(title);
   const lines = rawContent.split('\n');
   let html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title} - 网络专家诊断报告</title>
+    <title>${safeTitle} - 网络专家诊断报告</title>
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
@@ -177,7 +191,7 @@ export function generateHtmlReport(title: string, rawContent: string): string {
 <body>
     <div class="container">
         <div class="header">
-            <h1>${title}</h1>
+            <h1>${safeTitle}</h1>
             <div class="meta-sub">
                 <span>生成系统: 一站式网络诊断及管理工具箱</span>
                 <span>•</span>
@@ -508,8 +522,8 @@ export function downloadReport(title: string, content: string) {
             animation: modal-spin 1s linear infinite;
             margin-bottom: 18px;
           "></div>
-          <div style="font-weight: 700; font-size: 14.5px; color: #1e293b; margin-bottom: 6px;">${titleText}</div>
-          <div style="font-size: 12px; color: #64748b; line-height: 1.5; max-width: 320px;">${subtitleText}</div>
+          <div style="font-weight: 700; font-size: 14.5px; color: #1e293b; margin-bottom: 6px;">${escapeHtml(titleText)}</div>
+          <div style="font-size: 12px; color: #64748b; line-height: 1.5; max-width: 320px;">${escapeHtml(subtitleText)}</div>
         </div>
         <style>
           @keyframes modal-spin {
@@ -528,18 +542,11 @@ export function downloadReport(title: string, content: string) {
     setTimeout(() => {
       try {
         const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${title.replace(/\s+/g, '_').toLowerCase()}_report_${new Date().toISOString().split('T')[0]}.txt`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, `${title.replace(/\s+/g, '_').toLowerCase()}_report_${new Date().toISOString().split('T')[0]}.txt`);
         dismissModal();
       } catch (err) {
         console.error("TXT report download error:", err);
-        alert(`导出 TXT 文本遇到错误: ${(err as Error).message || '未知异常'}`);
+        showAppToast(`导出 TXT 文本遇到错误: ${(err as Error).message || '未知异常'}`, 'error');
         dismissModal();
       }
     }, 900);
@@ -553,18 +560,11 @@ export function downloadReport(title: string, content: string) {
       try {
         const reportHtml = generateHtmlReport(title, content);
         const blob = new Blob([reportHtml], { type: 'text/html;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${title.replace(/\s+/g, '_').toLowerCase()}_report_${new Date().toISOString().split('T')[0]}.html`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, `${title.replace(/\s+/g, '_').toLowerCase()}_report_${new Date().toISOString().split('T')[0]}.html`);
         dismissModal();
       } catch (err) {
         console.error("HTML report download error:", err);
-        alert(`导出 HTML 网页遇到错误: ${(err as Error).message || '未知异常'}`);
+        showAppToast(`导出 HTML 网页遇到错误: ${(err as Error).message || '未知异常'}`, 'error');
         dismissModal();
       }
     }, 900);
@@ -584,14 +584,7 @@ export function downloadReport(title: string, content: string) {
 
         // 1. Silent download setup for double download reliability
         const blob = new Blob([reportHtml], { type: 'text/html;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${title.replace(/\s+/g, '_').toLowerCase()}_report_for_pdf_print.html`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, `${title.replace(/\s+/g, '_').toLowerCase()}_report_for_pdf_print.html`);
 
         // 2. Load printer iframe
         const iframe = document.createElement('iframe');
@@ -768,7 +761,7 @@ export function downloadReport(title: string, content: string) {
               <div style="font-weight: 700; font-size: 13.5px; color: #374151;">⚠️ 浏览器安全策略限制了脚本打印动作</div>
               
               <div style="color: #475569; font-size: 12.5px;">
-                部分严格浏览器安全防火墙拦截了打印调用：${errorInstance ? errorInstance.message : "受沙盒策略约束"}。但我们已顺利为您自动下载了本地专属印单。
+                部分严格浏览器安全防火墙拦截了打印调用：${escapeHtml(errorInstance ? errorInstance.message : "受沙盒策略约束")}。但我们已顺利为您自动下载了本地专属印单。
               </div>
 
               <div style="

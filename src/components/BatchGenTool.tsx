@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Wand2, Download, Copy, Play } from 'lucide-react';
 import { downloadReport, cn } from '../lib/utils';
+import { showAppToast } from '../lib/uiPrompt';
 import { addHistory } from '../lib/history';
 import { ToolComponentProps } from '../types';
 
@@ -46,7 +47,7 @@ export function BatchGenTool({ onExportReady }: ToolComponentProps) {
 
   const handleCopy = () => {
     navigator.clipboard.writeText(output);
-    alert('已复制到剪贴板');
+    showAppToast('已复制到剪贴板', 'success');
   };
 
   const handleExport = () => {

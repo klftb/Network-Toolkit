@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { Settings, Download, Upload, Database, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { triggerBlobDownload } from '../lib/utils';
 import { ToolComponentProps } from '../types';
 
 export function SettingsTool({ onExportReady }: ToolComponentProps) {
@@ -20,14 +21,7 @@ export function SettingsTool({ onExportReady }: ToolComponentProps) {
   const handleExport = () => {
     const appData = getExportData();
     const blob = new Blob([appData], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `nettools_backup_${new Date().getTime()}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `nettools_backup_${new Date().getTime()}.json`);
   };
 
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -39,18 +33,20 @@ export function SettingsTool({ onExportReady }: ToolComponentProps) {
         try {
             const data = JSON.parse(event.target?.result as string);
             
-            if (typeof data === 'object' && data !== null) {
+            if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
                 // Clear existing localStorage
                 localStorage.clear();
                 
-                // Import new data
-                for (const key in data) {
-                    if (data.hasOwnProperty(key)) {
-                        localStorage.setItem(key, data[key]);
+                // Import new data (only safe string entries)
+                for (const key of Object.keys(data)) {
+                    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+                    const val = data[key];
+                    if (typeof val === 'string') {
+                        localStorage.setItem(key, val);
                     }
                 }
                 
-                setImportStatus({ type: 'success', message: '配置数据导入成功请刷新页面以生效。' });
+                setImportStatus({ type: 'success', message: '配置数据导入成功，请刷新页面以生效。' });
                 
                 // Keep input value empty so same file can be selected again
                 if (fileInputRef.current) {
